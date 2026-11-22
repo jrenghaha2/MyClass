@@ -1,0 +1,1321 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, sendEmailVerification, signOut } from 'firebase/auth';
+import { AlertTriangle, Loader2, LogOut, MailCheck, ShieldAlert } from 'lucide-react';
+import {
+  auth,
+  ISOLATED_STORAGE_PREFIX,
+  testFirestoreConnection,
+} from './config/firebase';
+import { translate } from './data/kelaskuData';
+import {
+  checkAndSetSuperAdmin,
+  createUserClass,
+  DEFAULT_SYSTEM_CONFIG,
+  deleteAttendanceRange,
+  deleteBgFromFirestore,
+  deleteUserClassCascade,
+  ensureUserDocument,
+  fetchAttendanceRange,
+  fetchNilaiRange,
+  fetchSystemConfig,
+  fetchUserClasses,
+  loadAttendanceAndNilaiForDate,
+  loadBgFromFirestore,
+  loadClassState,
+  saveAttendanceAndNilai,
+  saveBgToFirestore,
+  saveClassState,
+  writeActivityLog,
+} from './services/firestoreService';
+import type {
+  ActivityLogEntry,
+  AdminUserSummary,
+  AppUser,
+  AttendanceDoc,
+  AttendanceStatus,
+  ClassMeta,
+  ConfirmOptions,
+  Gender,
+  KelasKuState,
+  LangCode,
+  NilaiDoc,
+  PickerHistoryEntry,
+  PovMode,
+  Student,
+  StudentStatus,
+  SuperAdminClassDetail,
+  SuperAdminClassSummary,
+  SyncStatus,
+  SystemConfig,
+  TeacherDeskPos,
+  ToastItem,
+} from './types/kelasku';
+import {
+  buildFreshState,
+  buildSeededState,
+  generateId,
+  getWeekNumber,
+  initSeats,
+  normalizeTeacherDeskPos,
+  shuffleSeatsPure,
+  syncStudentsBulk,
+  todayStr,
+} from './utils/kelaskuLogic';
+import { AttendanceModal, RekapAbsensiModal, RekapNilaiModal } from './components/AttendanceModals';
+import { ClassSelectorModal } from './components/ClassSelectorModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginScreen } from './components/LoginScreen';
+import { PickerView } from './components/PickerView';
+import { SeatingView } from './components/SeatingView';
+import { SettingsModal } from './components/SettingsModal';
+import { StudentManagerModal } from './components/StudentManagerModal';
+import { SuperAdminModal } from './components/SuperAdminModal';
+import { ToastContainer } from './components/ToastContainer';
+import { Toolbar } from './components/Toolbar';
+
+const STATE_STORAGE_KEY = `${ISOLATED_STORAGE_PREFIX}_state`;
+
+function bgStorageKey(uid: string): string {
+  return `${ISOLATED_STORAGE_PREFIX}_bg_${uid}`;
+}
+
+function loadCachedPreferences(): { theme: 'light' | 'dark'; lang: LangCode } {
+  try {
+    const raw = localStorage.getItem(STATE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<KelasKuState>;
+      return {
+        theme: parsed.theme === 'dark' ? 'dark' : 'light',
+        lang: parsed.lang === 'en' || parsed.lang === 'ja' ? parsed.lang : 'id',
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { theme: 'light', lang: 'id' };
+}
+
+function createDemoBootstrap() {
+  const seeded = buildSeededState('light', 'id');
+  const today = todayStr();
+  const sampleAtt: Record<string, Record<string, AttendanceStatus>> = {
+    [today]: Object.fromEntries(
+      seeded.students.map((s, idx) => [s.id, idx === 3 ? 'S' : idx === 7 ? 'I' : 'H'])
+    ),
+  };
+  const sampleNilai: Record<string, NilaiDoc> = {
+    [today]: {
+      date: today,
+      type: 'weekday',
+      week: getWeekNumber(today),
+      scores: Object.fromEntries(seeded.students.map((s, idx) => [s.id, 75 + ((idx * 7) % 25)])),
+    },
+  };
+  const demoUser: AppUser = {
+    uid: 'demo-superadmin',
+    email: 'ZiednaB@gmail.com',
+    displayName: 'Guru Superadmin',
+    photoURL: null,
+    emailVerified: true,
+    isDemo: true,
+  };
+  const demoClassesMeta: ClassMeta[] = [
+    { id: 'cls_demo_1', name: 'X IPA 1', studentCount: seeded.students.length, createdAt: new Date(), updatedAt: new Date() },
+    { id: 'cls_demo_2', name: 'XI IPS 2', studentCount: 18, createdAt: new Date(), updatedAt: new Date() },
+  ];
+  const demoUsers: AdminUserSummary[] = [
+    {
+      uid: 'demo-superadmin',
+      displayName: 'Guru Superadmin',
+      email: 'ZiednaB@gmail.com',
+      role: 'superadmin',
+      createdAt: new Date(),
+      lastLoginAt: new Date(),
+      classCount: 2,
+      studentCount: 38,
+    },
+    {
+      uid: 'demo-teacher-2',
+      displayName: 'Ibu Rina Kusuma',
+      email: 'rina.kusuma@sekolah.sch.id',
+      role: 'user',
+      createdAt: new Date(),
+      lastLoginAt: new Date(),
+      classCount: 1,
+      studentCount: 24,
+    },
+  ];
+  const demoSaClasses: SuperAdminClassSummary[] = [
+    { uid: 'demo-superadmin', userName: 'Guru Superadmin', classId: 'cls_demo_1', name: 'X IPA 1', studentCount: 20, updatedAt: new Date() },
+    { uid: 'demo-superadmin', userName: 'Guru Superadmin', classId: 'cls_demo_2', name: 'XI IPS 2', studentCount: 18, updatedAt: new Date() },
+    { uid: 'demo-teacher-2', userName: 'Ibu Rina Kusuma', classId: 'cls_demo_3', name: 'XII Bahasa', studentCount: 24, updatedAt: new Date() },
+  ];
+  const demoLogs: ActivityLogEntry[] = [
+    { id: 'log_1', uid: 'demo-superadmin', displayName: 'Guru Superadmin', email: 'ZiednaB@gmail.com', type: 'login', detail: {}, ts: new Date() },
+    { id: 'log_2', uid: 'demo-teacher-2', displayName: 'Ibu Rina Kusuma', email: 'rina.kusuma@sekolah.sch.id', type: 'attendance', detail: { date: today }, ts: new Date() },
+  ];
+  return { seeded, sampleAtt, sampleNilai, demoUser, demoClassesMeta, demoUsers, demoSaClasses, demoLogs };
+}
+
+function KelasKuApp() {
+  const isAutostartDemo = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('autostart') === '1';
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const demoRef = useRef<ReturnType<typeof createDemoBootstrap> | null>(
+    isAutostartDemo ? createDemoBootstrap() : null
+  );
+
+  const initialPrefs = useMemo(() => loadCachedPreferences(), []);
+  const [authReady, setAuthReady] = useState(isAutostartDemo);
+  const [user, setUser] = useState<AppUser | null>(demoRef.current?.demoUser ?? null);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(Boolean(isAutostartDemo));
+  const [systemConfig, setSystemConfig] = useState<SystemConfig>(DEFAULT_SYSTEM_CONFIG);
+
+  const [state, setState] = useState<KelasKuState>(() =>
+    demoRef.current
+      ? demoRef.current.seeded
+      : buildFreshState(initialPrefs.theme, initialPrefs.lang)
+  );
+  const [classes, setClasses] = useState<ClassMeta[]>(demoRef.current?.demoClassesMeta ?? []);
+  const [classesLoading, setClassesLoading] = useState(false);
+  const [activeClassId, setActiveClassId] = useState<string | null>(
+    demoRef.current ? 'cls_demo_1' : null
+  );
+  const [activeView, setActiveView] = useState<'seating' | 'picker'>('seating');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(navigator.onLine ? 'synced' : 'offline');
+  const [highlightedStudentId, setHighlightedStudentId] = useState<string | null>(null);
+  const [shuffleEvent, setShuffleEvent] = useState<{
+    id: number;
+    moves: Record<string, { fromSeat: number; toSeat: number }>;
+  } | null>(null);
+
+  // Modals
+  const [studentsOpen, setStudentsOpen] = useState(false);
+  const [classModalOpen, setClassModalOpen] = useState(false);
+  const [attendanceOpen, setAttendanceOpen] = useState(false);
+  const [rekapAbsensiOpen, setRekapAbsensiOpen] = useState(false);
+  const [rekapNilaiOpen, setRekapNilaiOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [superAdminOpen, setSuperAdminOpen] = useState(false);
+
+  // Toasts & Confirm Dialog
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmOpts, setConfirmOpts] = useState<ConfirmOptions | null>(null);
+  const confirmResolverRef = useRef<((accepted: boolean) => void) | null>(null);
+
+  // Demo in-memory stores for Attendance & Nilai
+  const demoAttStoreRef = useRef<Record<string, Record<string, AttendanceStatus>>>(
+    demoRef.current?.sampleAtt ?? {}
+  );
+  const demoNilaiStoreRef = useRef<Record<string, NilaiDoc>>(
+    demoRef.current?.sampleNilai ?? {}
+  );
+
+  // Debounced cloud save timer
+  const saveTimerRef = useRef<number | null>(null);
+  const isHydratingClassRef = useRef(false);
+
+  const t = useCallback((key: string) => translate(state.lang, key), [state.lang]);
+
+  const showToast = useCallback(
+    (message: string, type: 'success' | 'error' | 'info' | 'warning' = 'info') => {
+      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4200);
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const requestConfirm = useCallback((opts: ConfirmOptions): Promise<boolean> => {
+    return new Promise((resolve) => {
+      confirmResolverRef.current = resolve;
+      setConfirmOpts(opts);
+    });
+  }, []);
+
+  const handleConfirmResolve = (accepted: boolean) => {
+    setConfirmOpts(null);
+    confirmResolverRef.current?.(accepted);
+    confirmResolverRef.current = null;
+  };
+
+  // Apply theme & custom background to document
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', state.theme);
+  }, [state.theme]);
+
+  useEffect(() => {
+    if (state.bgImage) {
+      document.documentElement.style.setProperty('--custom-bg-image', `url("${state.bgImage}")`);
+      document.body.classList.add('has-bg-image');
+    } else {
+      document.documentElement.style.removeProperty('--custom-bg-image');
+      document.body.classList.remove('has-bg-image');
+    }
+  }, [state.bgImage]);
+
+  // Network online/offline listeners
+  useEffect(() => {
+    const onOnline = () => setSyncStatus('synced');
+    const onOffline = () => setSyncStatus('offline');
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Firestore connectivity check on mount (skipped in demo mode)
+  useEffect(() => {
+    if (isAutostartDemo) return;
+    void testFirestoreConnection();
+  }, [isAutostartDemo]);
+
+  // Select a class & load its Firestore state
+  const handleSelectClass = useCallback(
+    async (classId: string, targetUid?: string) => {
+      const uid = targetUid || user?.uid;
+      if (!uid) return;
+      setActiveClassId(classId);
+      setClassModalOpen(false);
+
+      if (user?.isDemo) {
+        return;
+      }
+
+      isHydratingClassRef.current = true;
+      setSyncStatus('syncing');
+      try {
+        const loaded = await loadClassState(uid, classId);
+        if (loaded) {
+          setState((prev) => {
+            const rows = loaded.rows || 4;
+            const cols = loaded.cols || 5;
+            return {
+              ...prev,
+              students: loaded.students || [],
+              seats: initSeats(rows, cols, loaded.seats || []),
+              rows,
+              cols,
+              pov: loaded.pov || 'teacher',
+              teacherDeskPos: normalizeTeacherDeskPos(loaded.teacherDeskPos),
+              pickerHistory: loaded.pickerHistory || [],
+              pickerAllowRepeat: Boolean(loaded.pickerAllowRepeat),
+            };
+          });
+        }
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+        showToast('Gagal memuat data kelas dari Firestore.', 'error');
+      } finally {
+        window.setTimeout(() => {
+          isHydratingClassRef.current = false;
+        }, 120);
+      }
+    },
+    [user, showToast]
+  );
+
+  // Firebase Auth listener
+  useEffect(() => {
+    if (isAutostartDemo) return;
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setUser(null);
+        setIsSuperAdmin(false);
+        setClasses([]);
+        setActiveClassId(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const appUser: AppUser = {
+        uid: fbUser.uid,
+        email: fbUser.email,
+        displayName: fbUser.displayName,
+        photoURL: fbUser.photoURL,
+        emailVerified: fbUser.emailVerified,
+      };
+      setUser(appUser);
+      setAuthReady(true);
+
+      // Load local background immediately for instant visual continuity
+      try {
+        const cachedBg = localStorage.getItem(bgStorageKey(appUser.uid));
+        if (cachedBg) {
+          setState((prev) => ({ ...prev, bgImage: cachedBg }));
+        }
+      } catch {
+        // ignore
+      }
+
+      const [cfg, adminFlag] = await Promise.all([
+        fetchSystemConfig(),
+        checkAndSetSuperAdmin(appUser),
+      ]);
+      setSystemConfig(cfg);
+      setIsSuperAdmin(adminFlag);
+
+      if (appUser.emailVerified) {
+        void ensureUserDocument(appUser).catch(() => {});
+        void writeActivityLog(appUser, 'login');
+      }
+
+      // Sync cloud background if local was empty
+      void loadBgFromFirestore(appUser.uid).then((cloudBg) => {
+        if (cloudBg) {
+          setState((prev) => ({ ...prev, bgImage: cloudBg }));
+          try {
+            localStorage.setItem(bgStorageKey(appUser.uid), cloudBg);
+          } catch {
+            // ignore quota
+          }
+        }
+      });
+
+      // Fetch user's classes
+      setClassesLoading(true);
+      try {
+        const list = await fetchUserClasses(appUser.uid);
+        setClasses(list);
+        if (list.length > 0) {
+          await handleSelectClass(list[0].id, appUser.uid);
+        } else {
+          setClassModalOpen(true);
+        }
+      } catch {
+        showToast('Gagal memuat daftar kelas.', 'error');
+      } finally {
+        setClassesLoading(false);
+      }
+    });
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAutostartDemo]);
+
+  // Persist state locally (isolated prefix) + debounced Firestore sync
+  const persistState = useCallback(
+    (nextState: KelasKuState) => {
+      try {
+        localStorage.setItem(
+          STATE_STORAGE_KEY,
+          JSON.stringify({ ...nextState, bgImage: null })
+        );
+      } catch {
+        // ignore
+      }
+
+      if (!user || user.isDemo || !user.emailVerified || !activeClassId || isHydratingClassRef.current) {
+        return;
+      }
+
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      setSyncStatus('syncing');
+      saveTimerRef.current = window.setTimeout(async () => {
+        try {
+          await saveClassState(user.uid, activeClassId, nextState);
+          setClasses((prev) =>
+            prev.map((c) =>
+              c.id === activeClassId ? { ...c, studentCount: nextState.students.length } : c
+            )
+          );
+          setSyncStatus('synced');
+        } catch {
+          setSyncStatus('error');
+        }
+      }, 900);
+    },
+    [user, activeClassId]
+  );
+
+  const updateState = useCallback(
+    (updater: (prev: KelasKuState) => KelasKuState) => {
+      setState((prev) => {
+        const next = updater(prev);
+        persistState(next);
+        return next;
+      });
+    },
+    [persistState]
+  );
+
+  const activeClass = useMemo(
+    () => classes.find((c) => c.id === activeClassId) || null,
+    [classes, activeClassId]
+  );
+
+  // Class CRUD
+  const handleCreateClass = async (name: string) => {
+    if (!user) return;
+    if (classes.length >= systemConfig.maxClassesPerUser) {
+      showToast(`Maksimal ${systemConfig.maxClassesPerUser} kelas per akun tercapai.`, 'warning');
+      return;
+    }
+
+    const seeded = buildSeededState(state.theme, state.lang);
+    if (user.isDemo) {
+      const id = `cls_demo_${Date.now()}`;
+      setClasses((prev) => [
+        ...prev,
+        { id, name, studentCount: seeded.students.length, createdAt: new Date(), updatedAt: new Date() },
+      ]);
+      setActiveClassId(id);
+      setState(seeded);
+      setClassModalOpen(false);
+      showToast(`Kelas "${name}" dibuat!`, 'success');
+      return;
+    }
+
+    if (!user.emailVerified) {
+      showToast('Verifikasi email terlebih dahulu untuk membuat kelas baru.', 'warning');
+      return;
+    }
+
+    try {
+      const id = await createUserClass(user.uid, name, seeded);
+      const nextMeta: ClassMeta = {
+        id,
+        name,
+        studentCount: seeded.students.length,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      setClasses((prev) => [...prev, nextMeta]);
+      setActiveClassId(id);
+      setState((prev) => ({ ...seeded, bgImage: prev.bgImage }));
+      setClassModalOpen(false);
+      void writeActivityLog(user, 'class_create', { className: name });
+      showToast(`Kelas "${name}" berhasil dibuat!`, 'success');
+    } catch {
+      showToast('Gagal membuat kelas baru.', 'error');
+    }
+  };
+
+  const handleDeleteClass = async (classId: string, name: string) => {
+    if (!user) return;
+    const ok = await requestConfirm({
+      title: `Hapus Kelas "${name}"`,
+      message: t('toast_class_delete_confirm'),
+      confirmLabel: 'Hapus Kelas',
+      danger: true,
+    });
+    if (!ok) return;
+
+    if (!user.isDemo) {
+      try {
+        await deleteUserClassCascade(user.uid, classId);
+        void writeActivityLog(user, 'class_delete', { className: name });
+      } catch {
+        showToast('Gagal menghapus kelas.', 'error');
+        return;
+      }
+    }
+
+    const remaining = classes.filter((c) => c.id !== classId);
+    setClasses(remaining);
+    showToast(`Kelas "${name}" dihapus.`, 'success');
+    if (activeClassId === classId) {
+      if (remaining.length > 0) {
+        await handleSelectClass(remaining[0].id);
+      } else {
+        setActiveClassId(null);
+        setState((prev) => buildFreshState(prev.theme, prev.lang));
+      }
+    }
+  };
+
+  // Seating Actions
+  const handleShuffle = () => {
+    const result = shuffleSeatsPure(state.students, state.seats);
+    if (result.shuffledCount === 0 && result.lockedCount === 0) {
+      showToast(t('toast_no_students'), 'warning');
+      return;
+    }
+
+    const prevSeatByStudent = new Map<string, number>();
+    state.seats.forEach((seat, idx) => {
+      if (seat.studentId) prevSeatByStudent.set(seat.studentId, idx);
+    });
+
+    const moves: Record<string, { fromSeat: number; toSeat: number }> = {};
+    result.nextSeats.forEach((seat, toSeat) => {
+      if (!seat.studentId) return;
+      const fromSeat = prevSeatByStudent.get(seat.studentId);
+      if (fromSeat !== undefined && fromSeat !== toSeat) {
+        moves[seat.studentId] = { fromSeat, toSeat };
+      }
+    });
+
+    if (activeView !== 'seating') {
+      setActiveView('seating');
+    }
+    setShuffleEvent({ id: Date.now(), moves });
+    updateState((prev) => ({ ...prev, seats: result.nextSeats }));
+    if (user && !user.isDemo) {
+      void writeActivityLog(user, 'shuffle', { className: activeClass?.name || '' });
+    }
+    showToast(
+      result.lockedCount > 0
+        ? `${t('toast_shuffled')} (${result.lockedCount} ${t('toast_locked_seats')})`
+        : t('toast_shuffled'),
+      'success'
+    );
+  };
+
+  const handleApplyGridSize = (rows: number, cols: number) => {
+    updateState((prev) => ({
+      ...prev,
+      rows,
+      cols,
+      seats: initSeats(rows, cols, prev.seats),
+    }));
+    showToast(`Denah diubah ke ${rows} × ${cols}.`, 'success');
+  };
+
+  const handleToggleLock = (seatIdx: number) => {
+    updateState((prev) => {
+      const nextSeats = prev.seats.map((s, i) => (i === seatIdx ? { ...s, locked: !s.locked } : s));
+      return { ...prev, seats: nextSeats };
+    });
+  };
+
+  const handleToggleDisable = (seatIdx: number) => {
+    updateState((prev) => {
+      const nextSeats = prev.seats.map((s, i) => {
+        if (i !== seatIdx) return s;
+        const nextDisabled = !s.disabled;
+        return {
+          ...s,
+          disabled: nextDisabled,
+          studentId: nextDisabled ? null : s.studentId,
+          locked: nextDisabled ? false : s.locked,
+        };
+      });
+      return { ...prev, seats: nextSeats };
+    });
+  };
+
+  const handleToggleSeatGender = (seatIdx: number) => {
+    const stuId = state.seats[seatIdx]?.studentId;
+    if (!stuId) return;
+    updateState((prev) => ({
+      ...prev,
+      students: prev.students.map((s) =>
+        s.id === stuId ? { ...s, gender: s.gender === 'male' ? 'female' : 'male' } : s
+      ),
+    }));
+  };
+
+  const handleChangeTeacherDeskPos = (pos: TeacherDeskPos) => {
+    updateState((prev) => ({ ...prev, teacherDeskPos: normalizeTeacherDeskPos(pos) }));
+  };
+
+  // Student CRUD Actions
+  const handleAddStudent = (name: string, gender: Gender, status: StudentStatus) => {
+    const student: Student = { id: generateId(), name, gender, status };
+    updateState((prev) => {
+      const nextStudents = [...prev.students, student];
+      const nextSeats = prev.seats.map((s) => ({ ...s }));
+      if (status === 'present') {
+        const emptyIdx = nextSeats.findIndex((s) => !s.disabled && !s.studentId);
+        if (emptyIdx >= 0) nextSeats[emptyIdx].studentId = student.id;
+      }
+      return { ...prev, students: nextStudents, seats: nextSeats };
+    });
+    if (user && !user.isDemo) {
+      void writeActivityLog(user, 'student_add', { name });
+    }
+    showToast(t('toast_student_added'), 'success');
+  };
+
+  const handleUpdateStudent = (id: string, name: string, gender: Gender, status: StudentStatus) => {
+    updateState((prev) => {
+      const nextStudents = prev.students.map((s) =>
+        s.id === id ? { ...s, name, gender, status } : s
+      );
+      const nextSeats = prev.seats.map((s) => ({ ...s }));
+      if (status === 'absent') {
+        nextSeats.forEach((s) => {
+          if (s.studentId === id) {
+            s.studentId = null;
+            s.locked = false;
+          }
+        });
+      } else if (!nextSeats.some((s) => s.studentId === id)) {
+        const emptyIdx = nextSeats.findIndex((s) => !s.disabled && !s.studentId);
+        if (emptyIdx >= 0) nextSeats[emptyIdx].studentId = id;
+      }
+      return { ...prev, students: nextStudents, seats: nextSeats };
+    });
+    showToast(t('toast_student_updated'), 'success');
+  };
+
+  const handleDeleteStudent = (id: string) => {
+    const target = state.students.find((s) => s.id === id);
+    updateState((prev) => ({
+      ...prev,
+      students: prev.students.filter((s) => s.id !== id),
+      seats: prev.seats.map((s) =>
+        s.studentId === id ? { ...s, studentId: null, locked: false } : s
+      ),
+    }));
+    if (user && !user.isDemo && target) {
+      void writeActivityLog(user, 'student_delete', { name: target.name });
+    }
+    showToast(t('toast_student_deleted'), 'info');
+  };
+
+  const handleToggleStudentStatus = (id: string) => {
+    const target = state.students.find((s) => s.id === id);
+    if (!target) return;
+    const nextStatus: StudentStatus = target.status === 'present' ? 'absent' : 'present';
+    handleUpdateStudent(target.id, target.name, target.gender, nextStatus);
+  };
+
+  const handleMarkAllStudents = (status: StudentStatus) => {
+    updateState((prev) => {
+      const nextStudents = prev.students.map((s) => ({ ...s, status }));
+      const nextSeats = prev.seats.map((s) => ({ ...s }));
+      if (status === 'absent') {
+        nextSeats.forEach((s) => {
+          s.studentId = null;
+          s.locked = false;
+        });
+      } else {
+        const seated = new Set(nextSeats.map((s) => s.studentId).filter(Boolean));
+        nextStudents.forEach((stu) => {
+          if (!seated.has(stu.id)) {
+            const idx = nextSeats.findIndex((s) => !s.disabled && !s.studentId);
+            if (idx >= 0) nextSeats[idx].studentId = stu.id;
+          }
+        });
+      }
+      return { ...prev, students: nextStudents, seats: nextSeats };
+    });
+    showToast(status === 'present' ? t('toast_all_present') : t('toast_all_absent'), 'info');
+  };
+
+  const handleResetDefaults = async () => {
+    const ok = await requestConfirm({
+      title: t('btn_reset'),
+      message: t('toast_reset_confirm'),
+      confirmLabel: 'Reset',
+      danger: true,
+    });
+    if (!ok) return;
+    updateState((prev) => {
+      const seeded = buildSeededState(prev.theme, prev.lang);
+      return { ...seeded, bgImage: prev.bgImage, teacherDeskPos: prev.teacherDeskPos };
+    });
+    showToast(t('toast_reset'), 'success');
+  };
+
+  const handleSortStudents = (mode: 'alpha' | 'status') => {
+    updateState((prev) => {
+      const sorted = [...prev.students].sort((a, b) => {
+        if (mode === 'alpha') return a.name.localeCompare(b.name);
+        if (a.status !== b.status) return a.status === 'present' ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      return { ...prev, students: sorted };
+    });
+    showToast(mode === 'alpha' ? t('toast_sort_alpha') : t('toast_sort_status'), 'info');
+  };
+
+  const handleBulkSync = (rawLines: string, genderOverrides: Record<string, Gender>) => {
+    const res = syncStudentsBulk(
+      state,
+      rawLines,
+      systemConfig.maxStudentsPerClass,
+      genderOverrides
+    );
+    updateState(() => res.nextState);
+    const msg = `+${res.addedCount} ${t('word_added')}, -${res.removedCount} ${t('word_removed')} (${res.nextState.students.length} ${t('word_total')})${
+      res.truncated ? ` · dipotong maks ${systemConfig.maxStudentsPerClass}` : ''
+    }`;
+    showToast(msg, 'success');
+  };
+
+  const handleApplyAiGenders = (genderMap: Record<string, Gender>): number => {
+    const lowerMap = new Map<string, Gender>();
+    Object.entries(genderMap).forEach(([k, v]) => lowerMap.set(k.trim().toLowerCase(), v));
+    let changed = 0;
+    updateState((prev) => {
+      const nextStudents = prev.students.map((s) => {
+        const aiGender = lowerMap.get(s.name.trim().toLowerCase());
+        if (aiGender && aiGender !== s.gender) {
+          changed++;
+          return { ...s, gender: aiGender };
+        }
+        return s;
+      });
+      return { ...prev, students: nextStudents };
+    });
+    return changed;
+  };
+
+  // Picker Actions
+  const handleRecordPick = (entry: PickerHistoryEntry, studentId: string) => {
+    updateState((prev) => ({
+      ...prev,
+      pickerHistory: [...prev.pickerHistory, entry].slice(-300),
+    }));
+    setHighlightedStudentId(studentId);
+    window.setTimeout(() => setHighlightedStudentId(null), 5000);
+  };
+
+  const handleUndoPick = () => {
+    updateState((prev) => ({
+      ...prev,
+      pickerHistory: prev.pickerHistory.slice(0, -1),
+    }));
+  };
+
+  const handleClearHistory = () => {
+    updateState((prev) => ({ ...prev, pickerHistory: [] }));
+  };
+
+  // Attendance & Nilai Handlers (work seamlessly in both live Firestore & Demo mode)
+  const handleLoadAttendanceDate = useCallback(
+    async (date: string) => {
+      if (!user || !activeClassId) {
+        return { attendanceExists: false, attendance: {}, nilai: {} };
+      }
+      if (user.isDemo) {
+        const att = demoAttStoreRef.current[date];
+        const nil = demoNilaiStoreRef.current[date];
+        return {
+          attendanceExists: Boolean(att),
+          attendance: att || {},
+          nilai: nil?.scores || {},
+        };
+      }
+      return loadAttendanceAndNilaiForDate(user.uid, activeClassId, date);
+    },
+    [user, activeClassId]
+  );
+
+  const handleSaveAttendanceDate = async (
+    date: string,
+    records: Record<string, AttendanceStatus>,
+    dayType: 'monday' | 'weekday' | null,
+    scores: Record<string, number>
+  ) => {
+    if (!user || !activeClassId) return;
+    if (user.isDemo) {
+      demoAttStoreRef.current[date] = { ...records };
+      if (dayType) {
+        demoNilaiStoreRef.current[date] = {
+          date,
+          type: dayType,
+          week: getWeekNumber(date),
+          scores: { ...scores },
+        };
+      }
+    } else {
+      await saveAttendanceAndNilai(user.uid, activeClassId, date, records, dayType, scores);
+      void writeActivityLog(user, 'attendance', { date, className: activeClass?.name || '' });
+    }
+
+    // Mirror legacy app-core.js behavior: if saving today's date, sync seating chart statuses
+    if (date === todayStr()) {
+      updateState((prev) => {
+        const nextStudents = prev.students.map((s) => {
+          const code = records[s.id];
+          if (!code) return s;
+          return { ...s, status: code === 'H' ? ('present' as const) : ('absent' as const) };
+        });
+        const absentSet = new Set(
+          nextStudents.filter((s) => s.status === 'absent').map((s) => s.id)
+        );
+        const nextSeats = prev.seats.map((seat) =>
+          seat.studentId && absentSet.has(seat.studentId)
+            ? { ...seat, studentId: null, locked: false }
+            : { ...seat }
+        );
+        const seated = new Set(nextSeats.map((s) => s.studentId).filter(Boolean));
+        nextStudents
+          .filter((s) => s.status === 'present' && !seated.has(s.id))
+          .forEach((stu) => {
+            const idx = nextSeats.findIndex((seat) => !seat.disabled && !seat.studentId);
+            if (idx >= 0) nextSeats[idx].studentId = stu.id;
+          });
+        return { ...prev, students: nextStudents, seats: nextSeats };
+      });
+    }
+
+    showToast(
+      Object.keys(scores).length > 0 ? `${t('toast_att_saved')} & ${t('toast_nilai_saved')}` : t('toast_att_saved'),
+      'success'
+    );
+  };
+
+  const handleFetchAttendanceRange = useCallback(
+    async (from: string, to: string): Promise<AttendanceDoc[]> => {
+      if (!user || !activeClassId) return [];
+      if (user.isDemo) {
+        return Object.entries(demoAttStoreRef.current)
+          .filter(([d]) => d >= from && d <= to)
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([date, records]) => ({ date, records }));
+      }
+      return fetchAttendanceRange(user.uid, activeClassId, from, to);
+    },
+    [user, activeClassId]
+  );
+
+  const handleDeleteAttendanceRange = async (from: string, to: string): Promise<number> => {
+    if (!user || !activeClassId) return 0;
+    const ok = await requestConfirm({
+      title: t('btn_del_date'),
+      message: `Hapus seluruh data absensi dari ${from} sampai ${to}?`,
+      confirmLabel: 'Hapus',
+      danger: true,
+    });
+    if (!ok) return 0;
+
+    let deleted = 0;
+    if (user.isDemo) {
+      Object.keys(demoAttStoreRef.current).forEach((d) => {
+        if (d >= from && d <= to) {
+          delete demoAttStoreRef.current[d];
+          deleted++;
+        }
+      });
+    } else {
+      deleted = await deleteAttendanceRange(user.uid, activeClassId, from, to);
+    }
+    showToast(deleted > 0 ? `${t('toast_att_deleted')} (${deleted})` : t('rekap_no_data'), 'info');
+    return deleted;
+  };
+
+  const handleImportAttendanceDocs = async (
+    recordsByDate: Record<string, Record<string, AttendanceStatus>>
+  ) => {
+    if (!user || !activeClassId) return;
+    const entries = Object.entries(recordsByDate);
+    if (user.isDemo) {
+      entries.forEach(([d, recs]) => {
+        demoAttStoreRef.current[d] = recs;
+      });
+      return;
+    }
+    await Promise.all(
+      entries.map(([date, recs]) => saveAttendanceAndNilai(user.uid, activeClassId, date, recs, null, {}))
+    );
+  };
+
+  const handleFetchNilaiRange = useCallback(
+    async (from: string, to: string): Promise<NilaiDoc[]> => {
+      if (!user || !activeClassId) return [];
+      if (user.isDemo) {
+        return Object.values(demoNilaiStoreRef.current)
+          .filter((d) => d.date >= from && d.date <= to)
+          .sort((a, b) => a.date.localeCompare(b.date));
+      }
+      return fetchNilaiRange(user.uid, activeClassId, from, to);
+    },
+    [user, activeClassId]
+  );
+
+  // Settings Handlers
+  const handleSetBackground = async (dataUrl: string) => {
+    setState((prev) => ({ ...prev, bgImage: dataUrl }));
+    if (user) {
+      try {
+        localStorage.setItem(bgStorageKey(user.uid), dataUrl);
+      } catch {
+        // ignore quota
+      }
+      if (!user.isDemo && user.emailVerified) {
+        showToast(t('toast_bg_uploading'), 'info');
+        try {
+          await saveBgToFirestore(user.uid, dataUrl);
+          showToast(t('toast_bg_set'), 'success');
+          return;
+        } catch {
+          showToast(t('toast_bg_local'), 'warning');
+          return;
+        }
+      }
+    }
+    showToast(t('toast_bg_set'), 'success');
+  };
+
+  const handleClearBackground = async () => {
+    setState((prev) => ({ ...prev, bgImage: null }));
+    if (user) {
+      try {
+        localStorage.removeItem(bgStorageKey(user.uid));
+      } catch {
+        // ignore
+      }
+      if (!user.isDemo && user.emailVerified) {
+        await deleteBgFromFirestore(user.uid);
+      }
+    }
+    showToast(t('toast_bg_cleared'), 'info');
+  };
+
+  const handleClearLocalCache = async () => {
+    const ok = await requestConfirm({
+      title: t('settings_clear_all'),
+      message: t('toast_clear_confirm'),
+      confirmLabel: t('btn_clear_all'),
+      danger: true,
+    });
+    if (!ok) return;
+    // Strictly clear only KelasKu project-isolated keys, never touching other GitHub Pages apps!
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith(ISOLATED_STORAGE_PREFIX)) {
+        localStorage.removeItem(k);
+      }
+    });
+    window.location.reload();
+  };
+
+  const handleLogout = async () => {
+    if (user?.isDemo) {
+      setUser(null);
+      setIsSuperAdmin(false);
+      return;
+    }
+    if (user) {
+      void writeActivityLog(user, 'logout');
+    }
+    await signOut(auth);
+  };
+
+  // Loading auth screen
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
+        <Loader2 className="w-7 h-7 animate-spin text-[var(--accent-primary)]" />
+        <p className="text-sm font-medium">Memuat KelasKu...</p>
+      </div>
+    );
+  }
+
+  // Unauthenticated -> Login Screen
+  if (!user) {
+    return (
+      <>
+        <LoginScreen />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Maintenance Mode Gate for non-superadmins
+  if (systemConfig.maintenanceMode && !isSuperAdmin) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-5">
+        <div className="max-w-md w-full rounded-2xl bg-[var(--bg-card)] border border-[var(--border-primary)] shadow-xl p-7 text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-[#d97706] flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h1 className="font-display text-3xl font-bold text-[var(--text-primary)]">
+            Sedang Pemeliharaan
+          </h1>
+          <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+            KelasKu sedang dalam mode maintenance oleh Superadmin. Silakan coba kembali beberapa saat lagi.
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-card)] text-sm font-semibold text-[var(--text-primary)] cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Keluar</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const demoClassDetail: SuperAdminClassDetail | undefined = user.isDemo
+    ? {
+        uid: user.uid,
+        classId: activeClassId || 'cls_demo_1',
+        userName: user.displayName || 'Guru Superadmin',
+        className: activeClass?.name || 'X IPA 1',
+        students: state.students,
+        rows: state.rows,
+        cols: state.cols,
+        attendanceDocs: Object.entries(demoAttStoreRef.current).map(([date, records]) => ({
+          date,
+          records,
+        })),
+        nilaiDocs: Object.values(demoNilaiStoreRef.current),
+      }
+    : undefined;
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Toolbar
+        user={user}
+        isSuperAdmin={isSuperAdmin}
+        activeView={activeView}
+        onSwitchView={setActiveView}
+        pov={state.pov}
+        onChangePov={(pov: PovMode) => updateState((prev) => ({ ...prev, pov }))}
+        lang={state.lang}
+        onChangeLang={(lang: LangCode) => updateState((prev) => ({ ...prev, lang }))}
+        theme={state.theme}
+        onToggleTheme={() =>
+          updateState((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        syncStatus={syncStatus}
+        onShuffle={handleShuffle}
+        onOpenStudents={() => setStudentsOpen(true)}
+        onOpenAttendance={() => setAttendanceOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenClassSelector={() => setClassModalOpen(true)}
+        onOpenSuperAdmin={() => setSuperAdminOpen(true)}
+        onLogout={() => void handleLogout()}
+        t={t}
+      />
+
+      <main className="flex-1 pt-20 md:pt-22 pb-24 md:pb-12">
+        {/* Maintenance notice banner visible only to Superadmin */}
+        {systemConfig.maintenanceMode && isSuperAdmin && (
+          <div className="max-w-[1360px] mx-auto px-3.5 md:px-6 mb-4">
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-500/12 border border-amber-500/35 text-xs text-[#d97706] font-medium">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>Mode Maintenance aktif — hanya Superadmin yang dapat mengakses aplikasi.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSuperAdminOpen(true)}
+                className="underline font-semibold cursor-pointer shrink-0"
+              >
+                Kelola
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Email verification notice for newly registered Email/Password accounts */}
+        {!user.isDemo && !user.emailVerified && (
+          <div className="max-w-[1360px] mx-auto px-3.5 md:px-6 mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs text-[var(--text-primary)]">
+              <div className="flex items-center gap-2">
+                <MailCheck className="w-4 h-4 text-[#2563eb] shrink-0" />
+                <span>
+                  Email kamu belum terverifikasi. Cek inbox untuk verifikasi agar perubahan tersinkronisasi ke cloud.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (auth.currentUser) {
+                      try {
+                        await sendEmailVerification(auth.currentUser);
+                        showToast('Email verifikasi dikirim ulang!', 'success');
+                      } catch {
+                        showToast('Tunggu sebentar sebelum mengirim ulang.', 'warning');
+                      }
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-primary)] font-semibold cursor-pointer"
+                >
+                  Kirim Ulang
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (auth.currentUser) {
+                      await auth.currentUser.reload();
+                      setUser((prev) =>
+                        prev ? { ...prev, emailVerified: Boolean(auth.currentUser?.emailVerified) } : prev
+                      );
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#2563eb] text-white font-semibold cursor-pointer"
+                >
+                  Sudah Verifikasi
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeView === 'seating' ? (
+          <SeatingView
+            state={state}
+            activeClassName={activeClass?.name || null}
+            highlightedStudentId={highlightedStudentId}
+            shuffleEvent={shuffleEvent}
+            onChangePov={(pov: PovMode) => updateState((prev) => ({ ...prev, pov }))}
+            onApplyGridSize={handleApplyGridSize}
+            onToggleLock={handleToggleLock}
+            onToggleDisable={handleToggleDisable}
+            onToggleGender={handleToggleSeatGender}
+            onChangeTeacherDeskPos={handleChangeTeacherDeskPos}
+            onOpenClassSelector={() => setClassModalOpen(true)}
+            t={t}
+          />
+        ) : (
+          <PickerView
+            state={state}
+            onRecordPick={handleRecordPick}
+            onUndoPick={handleUndoPick}
+            onClearHistory={handleClearHistory}
+            onToggleAllowRepeat={(allow) =>
+              updateState((prev) => ({ ...prev, pickerAllowRepeat: allow }))
+            }
+            onNotify={showToast}
+            t={t}
+          />
+        )}
+      </main>
+
+      {/* Modals */}
+      <StudentManagerModal
+        open={studentsOpen}
+        state={state}
+        maxStudentsPerClass={systemConfig.maxStudentsPerClass}
+        onClose={() => setStudentsOpen(false)}
+        onAddStudent={handleAddStudent}
+        onUpdateStudent={handleUpdateStudent}
+        onDeleteStudent={handleDeleteStudent}
+        onToggleStatus={handleToggleStudentStatus}
+        onMarkAll={handleMarkAllStudents}
+        onResetDefaults={() => void handleResetDefaults()}
+        onSortStudents={handleSortStudents}
+        onBulkSync={handleBulkSync}
+        onApplyAiGenders={handleApplyAiGenders}
+        onShowToast={showToast}
+        t={t}
+      />
+
+      <ClassSelectorModal
+        open={classModalOpen}
+        canClose={Boolean(activeClassId)}
+        classes={classes}
+        activeClassId={activeClassId}
+        maxClassesPerUser={systemConfig.maxClassesPerUser}
+        loading={classesLoading}
+        onClose={() => setClassModalOpen(false)}
+        onSelectClass={(id) => void handleSelectClass(id)}
+        onCreateClass={handleCreateClass}
+        onDeleteClass={handleDeleteClass}
+        t={t}
+      />
+
+      <AttendanceModal
+        open={attendanceOpen}
+        students={state.students}
+        lang={state.lang}
+        onClose={() => setAttendanceOpen(false)}
+        onOpenRekapAbsensi={() => setRekapAbsensiOpen(true)}
+        onOpenRekapNilai={() => setRekapNilaiOpen(true)}
+        onLoadDate={handleLoadAttendanceDate}
+        onSaveDate={handleSaveAttendanceDate}
+        t={t}
+      />
+
+      <RekapAbsensiModal
+        open={rekapAbsensiOpen}
+        students={state.students}
+        className={activeClass?.name || 'KelasKu'}
+        onClose={() => setRekapAbsensiOpen(false)}
+        onFetchRange={handleFetchAttendanceRange}
+        onDeleteRange={handleDeleteAttendanceRange}
+        onImportDocs={handleImportAttendanceDocs}
+        onShowToast={showToast}
+        t={t}
+      />
+
+      <RekapNilaiModal
+        open={rekapNilaiOpen}
+        students={state.students}
+        className={activeClass?.name || 'KelasKu'}
+        onClose={() => setRekapNilaiOpen(false)}
+        onFetchNilaiRange={handleFetchNilaiRange}
+        t={t}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        state={state}
+        activeClassName={activeClass?.name || null}
+        onClose={() => setSettingsOpen(false)}
+        onImportState={(parsed) => {
+          updateState((prev) => {
+            const rows = typeof parsed.rows === 'number' ? parsed.rows : prev.rows;
+            const cols = typeof parsed.cols === 'number' ? parsed.cols : prev.cols;
+            return {
+              ...prev,
+              students: Array.isArray(parsed.students) ? parsed.students : prev.students,
+              seats: initSeats(rows, cols, Array.isArray(parsed.seats) ? parsed.seats : prev.seats),
+              rows,
+              cols,
+              pov: parsed.pov === 'student' ? 'student' : 'teacher',
+              teacherDeskPos: normalizeTeacherDeskPos(parsed.teacherDeskPos),
+              pickerHistory: Array.isArray(parsed.pickerHistory) ? parsed.pickerHistory : [],
+              pickerAllowRepeat: Boolean(parsed.pickerAllowRepeat),
+            };
+          });
+        }}
+        onSetBackground={handleSetBackground}
+        onClearBackground={handleClearBackground}
+        onTogglePov={() =>
+          updateState((prev) => ({ ...prev, pov: prev.pov === 'teacher' ? 'student' : 'teacher' }))
+        }
+        onClearLocalCache={() => void handleClearLocalCache()}
+        onShowToast={showToast}
+        t={t}
+      />
+
+      {isSuperAdmin && (
+        <SuperAdminModal
+          open={superAdminOpen}
+          currentUser={user}
+          systemConfig={systemConfig}
+          demoUsers={demoRef.current?.demoUsers}
+          demoClasses={demoRef.current?.demoSaClasses}
+          demoLogs={demoRef.current?.demoLogs}
+          demoClassDetail={demoClassDetail}
+          onClose={() => setSuperAdminOpen(false)}
+          onSystemConfigUpdated={setSystemConfig}
+          onRequestConfirm={requestConfirm}
+          onShowToast={showToast}
+          t={t}
+        />
+      )}
+
+      <ConfirmDialog
+        options={confirmOpts}
+        onConfirm={() => handleConfirmResolve(true)}
+        onCancel={() => handleConfirmResolve(false)}
+      />
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <KelasKuApp />
+    </ErrorBoundary>
+  );
+}

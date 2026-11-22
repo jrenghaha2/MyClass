@@ -1,0 +1,155 @@
+@import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --font-display: 'Caveat', cursive;
+  --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --bg-primary: #faf8f3;
+  --bg-secondary: #f0ede4;
+  --bg-card: #ffffff;
+  --bg-card-hover: #fffdf7;
+  --bg-modal: #ffffff;
+  --bg-overlay: rgba(24, 20, 14, 0.55);
+  --bg-input: #f6f3eb;
+  --bg-toolbar: #ffffff;
+
+  --text-primary: #1e1a10;
+  --text-secondary: #625a44;
+  --text-muted: #8b826d;
+
+  --accent-primary: #e8642a;
+  --accent-primary-dark: #c94f18;
+  --accent-hover: #c94f18;
+  --accent-secondary: #2563eb;
+  --accent-success: #16a34a;
+  --accent-danger: #dc2626;
+  --accent-warning: #d97706;
+  --accent-purple: #7c3aed;
+  --accent-purple-dark: #5b21b6;
+
+  --border-primary: #e2dbcc;
+  --border-secondary: #cfc7b2;
+
+  --seat-locked-bg: #fef3c7;
+  --seat-locked-border: #f59e0b;
+  --seat-highlight-bg: #fff7ed;
+  --seat-highlight-border: #e8642a;
+
+  --ruler-line: rgba(163, 191, 220, 0.3);
+}
+
+[data-theme="dark"] {
+  --bg-primary: #13120e;
+  --bg-secondary: #1d1b15;
+  --bg-card: #252219;
+  --bg-card-hover: #2e2a1f;
+  --bg-modal: #1c1a14;
+  --bg-overlay: rgba(0, 0, 0, 0.72);
+  --bg-input: #171510;
+  --bg-toolbar: #191711;
+
+  --text-primary: #f2eee3;
+  --text-secondary: #beb398;
+  --text-muted: #867c66;
+
+  --border-primary: #332f22;
+  --border-secondary: #46402e;
+
+  --seat-locked-bg: #2e2410;
+  --seat-locked-border: #d97706;
+  --seat-highlight-bg: #2e1b0d;
+  --seat-highlight-border: #e8642a;
+
+  --ruler-line: rgba(90, 98, 108, 0.22);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-body);
+    color: var(--text-primary);
+    background-color: var(--bg-primary);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+    background-image: repeating-linear-gradient(
+      transparent,
+      transparent 27px,
+      var(--ruler-line) 27px,
+      var(--ruler-line) 28px
+    );
+    background-attachment: fixed;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  body.has-bg-image {
+    background-image: none;
+  }
+
+  body.has-bg-image::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image: var(--custom-bg-image);
+    background-size: cover;
+    background-position: center;
+    background-attachment: fixed;
+    filter: blur(2px) brightness(0.6);
+    transform: scale(1.04);
+    z-index: -1;
+    pointer-events: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-secondary);
+  border-radius: 9999px;
+}
+
+/* Print support for BOTH Attendance Report and Grade Report */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  [data-print-active="true"],
+  [data-print-active="true"] * {
+    visibility: visible !important;
+  }
+  [data-print-active="true"] {
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    padding: 20px !important;
+    z-index: 99999 !important;
+  }
+}

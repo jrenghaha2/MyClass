@@ -1,0 +1,178 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Role registry for Superadmin access control.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["superadmin", "user"] },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "displayName", "email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Root document for each authenticated user.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "displayName", "lastLoginAt"]
+    },
+    "ClassMeta": {
+      "title": "ClassMeta",
+      "description": "Metadata for a classroom owned by a user.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "studentCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "studentCount", "createdAt", "updatedAt"]
+    },
+    "ClassState": {
+      "title": "ClassState",
+      "description": "Seating arrangement, student roster, and picker state for a class.",
+      "type": "object",
+      "properties": {
+        "students": { "type": "array" },
+        "seats": { "type": "array" },
+        "rows": { "type": "number" },
+        "cols": { "type": "number" },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "lang": { "type": "string", "enum": ["en", "id", "ja"] },
+        "pov": { "type": "string", "enum": ["teacher", "student"] },
+        "teacherDeskPos": {
+          "type": "string",
+          "enum": ["front-left", "front-center", "front-right", "back-left", "back-center", "back-right"]
+        },
+        "pickerHistory": { "type": "array" },
+        "pickerAllowRepeat": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["students", "seats", "rows", "cols", "theme", "lang", "pov", "pickerHistory", "pickerAllowRepeat"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily attendance statuses keyed by student ID.",
+      "type": "object",
+      "properties": {
+        "_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "records": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["_date", "records", "updatedAt"]
+    },
+    "NilaiRecord": {
+      "title": "NilaiRecord",
+      "description": "Daily or weekly quiz scores keyed by student ID.",
+      "type": "object",
+      "properties": {
+        "_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "_type": { "type": "string", "enum": ["monday", "weekday"] },
+        "_week": { "type": "number" },
+        "scores": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["_date", "_type", "_week", "scores", "updatedAt"]
+    },
+    "BgImageMeta": {
+      "title": "BgImageMeta",
+      "description": "Metadata for chunked user background image.",
+      "type": "object",
+      "properties": {
+        "total": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["total", "updatedAt"]
+    },
+    "BgImageChunk": {
+      "title": "BgImageChunk",
+      "description": "Chunk payload for compressed background image.",
+      "type": "object",
+      "properties": {
+        "data": { "type": "string", "maxLength": 850000 }
+      },
+      "required": ["data"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Audit trail of user and superadmin actions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 180 },
+        "type": {
+          "type": "string",
+          "enum": ["login", "logout", "class_create", "class_delete", "attendance", "shuffle", "student_add", "student_delete", "admin"]
+        },
+        "detail": { "type": "object" },
+        "ts": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "type", "detail", "ts"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Global application settings managed by Superadmin.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maxClassesPerUser": { "type": "number" },
+        "maxStudentsPerClass": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["maintenanceMode", "maxClassesPerUser", "maxStudentsPerClass", "updatedAt", "updatedBy"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Superadmin and role registry documents."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user root profile documents."
+    },
+    "/users/{userId}/classes/{classId}": {
+      "schema": { "$ref": "#/entities/ClassMeta" },
+      "description": "Classes owned by a user."
+    },
+    "/users/{userId}/classes/{classId}/data/{docId}": {
+      "schema": { "$ref": "#/entities/ClassState" },
+      "description": "Serialized seating chart and student roster state (docId: state)."
+    },
+    "/users/{userId}/classes/{classId}/attendance/{dateId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily attendance records keyed by YYYY-MM-DD."
+    },
+    "/users/{userId}/classes/{classId}/nilai/{dateId}": {
+      "schema": { "$ref": "#/entities/NilaiRecord" },
+      "description": "Daily and weekly quiz score records keyed by YYYY-MM-DD."
+    },
+    "/users/{userId}/bg/{docId}": {
+      "schema": { "$ref": "#/entities/BgImageMeta" },
+      "description": "Metadata for user custom background image."
+    },
+    "/users/{userId}/bg/{docId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/BgImageChunk" },
+      "description": "Chunked base64 image payload for custom background."
+    },
+    "/logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Append-only user activity logs readable and deletable only by Superadmin."
+    },
+    "/system/{docId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Global system configuration (maintenance mode, class/student quotas)."
+    }
+  }
+}

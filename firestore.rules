@@ -1,0 +1,337 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── GLOBAL SAFETY NET ───
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ─── PRIMITIVE HELPERS ───
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateId(id) {
+      return id is string && id.size() == 10 && id.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isBootstrapSuperAdmin() {
+      return isVerified() && (
+        request.auth.token.email.lower() in ['ziednab@gmail.com', 'jrenghaha2@gmail.com'] ||
+        request.auth.uid == 'iUv9zpPl6xatlNbbozFQ1L67oxz1'
+      );
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapSuperAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'superadmin'
+      );
+    }
+
+    // ─── VALIDATION BLUEPRINTS ───
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['role', 'displayName', 'email', 'createdAt'])
+        && data.keys().hasOnly(['role', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.role is string && (data.role == 'superadmin' || data.role == 'user')
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 180
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['email', 'displayName', 'lastLoginAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'photoURL', 'lastLoginAt'])
+        && data.email is string && data.email.size() <= 180
+        && data.displayName is string && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.lastLoginAt is timestamp;
+    }
+
+    function isValidClassMeta(data) {
+      return data.keys().hasAll(['name', 'studentCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'studentCount', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.studentCount is int && data.studentCount >= 0 && data.studentCount <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassState(data) {
+      return data.keys().hasAll(['students', 'seats', 'rows', 'cols', 'theme', 'lang', 'pov', 'pickerHistory', 'pickerAllowRepeat', 'updatedAt'])
+        && data.keys().hasOnly(['students', 'seats', 'rows', 'cols', 'theme', 'lang', 'pov', 'teacherDeskPos', 'pickerHistory', 'pickerAllowRepeat', 'updatedAt'])
+        && data.students is list && data.students.size() <= 200
+        && (data.students.size() == 0 || data.students[0] is map)
+        && data.seats is list && data.seats.size() <= 150
+        && (data.seats.size() == 0 || data.seats[0] is map)
+        && data.rows is int && data.rows >= 1 && data.rows <= 10
+        && data.cols is int && data.cols >= 1 && data.cols <= 12
+        && data.theme is string && (data.theme == 'light' || data.theme == 'dark')
+        && data.lang is string && (data.lang == 'en' || data.lang == 'id' || data.lang == 'ja')
+        && data.pov is string && (data.pov == 'teacher' || data.pov == 'student')
+        && (!('teacherDeskPos' in data) || (data.teacherDeskPos is string && data.teacherDeskPos in ['front-left', 'front-center', 'front-right', 'back-left', 'back-center', 'back-right']))
+        && data.pickerHistory is list && data.pickerHistory.size() <= 300
+        && (data.pickerHistory.size() == 0 || data.pickerHistory[0] is map)
+        && data.pickerAllowRepeat is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceRecord(data, dateId) {
+      return data.keys().hasAll(['_date', 'records', 'updatedAt'])
+        && data.keys().hasOnly(['_date', 'records', 'updatedAt'])
+        && data._date is string && data._date.size() == 10 && data._date == dateId
+        && data.records is map && data.records.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNilaiRecord(data, dateId) {
+      return data.keys().hasAll(['_date', '_type', '_week', 'scores', 'updatedAt'])
+        && data.keys().hasOnly(['_date', '_type', '_week', 'scores', 'updatedAt'])
+        && data._date is string && data._date.size() == 10 && data._date == dateId
+        && data._type is string && (data._type == 'monday' || data._type == 'weekday')
+        && data._week is int && data._week >= 1 && data._week <= 54
+        && data.scores is map && data.scores.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBgMeta(data) {
+      return data.keys().hasAll(['total', 'updatedAt'])
+        && data.keys().hasOnly(['total', 'updatedAt'])
+        && data.total is int && data.total >= 1 && data.total <= 5
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBgChunk(data) {
+      return data.keys().hasAll(['data'])
+        && data.keys().hasOnly(['data'])
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 850000;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'type', 'detail', 'ts'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'type', 'detail', 'ts'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 180
+        && data.type is string && data.type.size() <= 32
+        && data.type in ['login', 'logout', 'class_create', 'class_delete', 'attendance', 'shuffle', 'student_add', 'student_delete', 'admin']
+        && data.detail is map && data.detail.size() <= 10
+        && data.ts == request.time;
+    }
+
+    function isValidSystemConfig(data) {
+      return data.keys().hasAll(['maintenanceMode', 'maxClassesPerUser', 'maxStudentsPerClass', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['maintenanceMode', 'maxClassesPerUser', 'maxStudentsPerClass', 'updatedAt', 'updatedBy'])
+        && data.maintenanceMode is bool
+        && data.maxClassesPerUser is int && data.maxClassesPerUser >= 1 && data.maxClassesPerUser <= 50
+        && data.maxStudentsPerClass is int && data.maxStudentsPerClass >= 1 && data.maxStudentsPerClass <= 200
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy.size() <= 128 && data.updatedBy == request.auth.uid;
+    }
+
+    // ─── /admins/{uid} ───
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin()
+        && isValidId(uid)
+        && isValidAdminRecord(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isSuperAdmin()
+        && isValidId(uid)
+        && isValidAdminRecord(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'email', 'updatedAt']);
+      allow delete: if isSuperAdmin() && isValidId(uid);
+    }
+
+    // ─── /system/{docId} ───
+    match /system/{docId} {
+      allow get: if isSignedIn() && docId == 'config';
+      allow create: if isSuperAdmin()
+        && docId == 'config'
+        && isValidSystemConfig(incoming());
+      allow update: if isSuperAdmin()
+        && docId == 'config'
+        && isValidSystemConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['maintenanceMode', 'maxClassesPerUser', 'maxStudentsPerClass', 'updatedAt', 'updatedBy']);
+    }
+
+    // ─── /users/{userId} ───
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().lastLoginAt == request.time
+        && (isOwner(userId) || isSuperAdmin());
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().lastLoginAt == request.time
+        && (
+          isSuperAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'lastLoginAt']))
+        );
+
+      // ─── /users/{userId}/classes/{classId} ───
+      match /classes/{classId} {
+        allow get: if isValidId(userId) && isValidId(classId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(classId)
+          && isValidClassMeta(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isOwner(userId);
+        allow update: if isVerified()
+          && isValidId(userId) && isValidId(classId)
+          && isValidClassMeta(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'studentCount', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(userId) && isValidId(classId) && (isOwner(userId) || isSuperAdmin());
+
+        // ─── /users/{userId}/classes/{classId}/data/{docId} ───
+        match /data/{docId} {
+          allow get: if isValidId(userId) && isValidId(classId) && docId == 'state' && (isOwner(userId) || isSuperAdmin());
+          allow create: if isVerified()
+            && isValidId(userId) && isValidId(classId) && docId == 'state'
+            && isValidClassState(incoming())
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isSuperAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow update: if isVerified()
+            && isValidId(userId) && isValidId(classId) && docId == 'state'
+            && isValidClassState(incoming())
+            && incoming().updatedAt == request.time
+            && (
+              isSuperAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['students', 'seats', 'rows', 'cols', 'theme', 'lang', 'pov', 'teacherDeskPos', 'pickerHistory', 'pickerAllowRepeat', 'updatedAt']))
+            )
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow delete: if isVerified() && isValidId(userId) && isValidId(classId) && docId == 'state' && (isOwner(userId) || isSuperAdmin());
+        }
+
+        // ─── /users/{userId}/classes/{classId}/attendance/{dateId} ───
+        match /attendance/{dateId} {
+          allow get: if isValidId(userId) && isValidId(classId) && isValidDateId(dateId) && (isOwner(userId) || isSuperAdmin());
+          allow list: if isValidId(userId) && isValidId(classId) && (isOwner(userId) || isSuperAdmin());
+          allow create: if isVerified()
+            && isValidId(userId) && isValidId(classId) && isValidDateId(dateId)
+            && isValidAttendanceRecord(incoming(), dateId)
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isSuperAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow update: if isVerified()
+            && isValidId(userId) && isValidId(classId) && isValidDateId(dateId)
+            && isValidAttendanceRecord(incoming(), dateId)
+            && incoming()._date == existing()._date
+            && incoming().updatedAt == request.time
+            && (
+              isSuperAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['records', 'updatedAt']))
+            )
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow delete: if isVerified() && isValidId(userId) && isValidId(classId) && isValidDateId(dateId) && (isOwner(userId) || isSuperAdmin());
+        }
+
+        // ─── /users/{userId}/classes/{classId}/nilai/{dateId} ───
+        match /nilai/{dateId} {
+          allow get: if isValidId(userId) && isValidId(classId) && isValidDateId(dateId) && (isOwner(userId) || isSuperAdmin());
+          allow list: if isValidId(userId) && isValidId(classId) && (isOwner(userId) || isSuperAdmin());
+          allow create: if isVerified()
+            && isValidId(userId) && isValidId(classId) && isValidDateId(dateId)
+            && isValidNilaiRecord(incoming(), dateId)
+            && incoming().updatedAt == request.time
+            && (isOwner(userId) || isSuperAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow update: if isVerified()
+            && isValidId(userId) && isValidId(classId) && isValidDateId(dateId)
+            && isValidNilaiRecord(incoming(), dateId)
+            && incoming()._date == existing()._date
+            && incoming().updatedAt == request.time
+            && (
+              isSuperAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['_type', '_week', 'scores', 'updatedAt']))
+            )
+            && exists(/databases/$(database)/documents/users/$(userId)/classes/$(classId));
+          allow delete: if isVerified() && isValidId(userId) && isValidId(classId) && isValidDateId(dateId) && (isOwner(userId) || isSuperAdmin());
+        }
+      }
+
+      // ─── /users/{userId}/bg/{docId} ───
+      match /bg/{docId} {
+        allow get: if isValidId(userId) && docId == 'image' && (isOwner(userId) || isSuperAdmin());
+        allow create: if isVerified()
+          && isValidId(userId) && docId == 'image'
+          && isValidBgMeta(incoming())
+          && incoming().updatedAt == request.time
+          && isOwner(userId);
+        allow update: if isVerified()
+          && isValidId(userId) && docId == 'image'
+          && isValidBgMeta(incoming())
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['total', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(userId) && docId == 'image' && (isOwner(userId) || isSuperAdmin());
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId) && docId == 'image' && isValidId(chunkId) && (isOwner(userId) || isSuperAdmin());
+          allow create: if isVerified()
+            && isValidId(userId) && docId == 'image' && isValidId(chunkId)
+            && isValidBgChunk(incoming())
+            && isOwner(userId);
+          allow update: if isVerified()
+            && isValidId(userId) && docId == 'image' && isValidId(chunkId)
+            && isValidBgChunk(incoming())
+            && (
+              isSuperAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['data']))
+            );
+          allow delete: if isVerified() && isValidId(userId) && docId == 'image' && isValidId(chunkId) && (isOwner(userId) || isSuperAdmin());
+        }
+      }
+    }
+
+    // ─── /logs/{logId} ───
+    match /logs/{logId} {
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidActivityLog(incoming());
+      allow get: if isSuperAdmin() && isValidId(logId);
+      allow list: if isSuperAdmin();
+      allow delete: if isSuperAdmin() && isValidId(logId);
+    }
+  }
+}

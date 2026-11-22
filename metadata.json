@@ -1,0 +1,8 @@
+{
+  "name": "KelasKu",
+  "description": "Aplikasi manajemen kelas, denah tempat duduk, acak nama, absensi, rekap nilai, dan panel Superadmin berbasis Firebase siap deploy ke GitHub Pages.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
