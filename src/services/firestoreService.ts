@@ -450,9 +450,16 @@ export async function fetchNilaiRange(
 export async function saveBgToFirestore(uid: string, base64: string): Promise<void> {
   const path = `users/${uid}/bg/image`;
   const CHUNK = 750000;
+  const trimmed = base64.trim();
+  if (!trimmed || !trimmed.startsWith('data:image/')) {
+    throw new Error('Format gambar latar belakang tidak valid.');
+  }
   const chunks: string[] = [];
-  for (let i = 0; i < base64.length && chunks.length < 5; i += CHUNK) {
-    chunks.push(base64.slice(i, i + CHUNK));
+  for (let i = 0; i < trimmed.length; i += CHUNK) {
+    chunks.push(trimmed.slice(i, i + CHUNK));
+  }
+  if (chunks.length === 0 || chunks.length > 5) {
+    throw new Error('Ukuran gambar terlalu besar untuk disimpan ke Firebase.');
   }
   try {
     await deleteBgFromFirestore(uid);
@@ -468,24 +475,27 @@ export async function saveBgToFirestore(uid: string, base64: string): Promise<vo
   }
 }
 
-export async function loadBgFromFirestore(uid: string): Promise<string | null> {
+export async function loadBgFromFirestore(
+  uid: string
+): Promise<{ ok: true; dataUrl: string | null } | { ok: false }> {
   try {
     const ref = doc(db, 'users', uid, 'bg', 'image');
     const meta = await getDoc(ref);
-    if (!meta.exists()) return null;
+    if (!meta.exists()) return { ok: true, dataUrl: null };
     const total = Number(meta.data().total || 0);
-    if (total < 1 || total > 5) return null;
+    if (total < 1 || total > 5) return { ok: true, dataUrl: null };
     const chunkDocs = await Promise.all(
       Array.from({ length: total }, (_, i) => getDoc(doc(ref, 'chunks', String(i))))
     );
     const parts: string[] = [];
     for (const d of chunkDocs) {
-      if (!d.exists() || typeof d.data().data !== 'string') return null;
+      if (!d.exists() || typeof d.data().data !== 'string') return { ok: true, dataUrl: null };
       parts.push(d.data().data);
     }
-    return parts.join('');
+    const merged = parts.join('');
+    return { ok: true, dataUrl: merged.startsWith('data:image/') ? merged : null };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
@@ -494,7 +504,7 @@ export async function deleteBgFromFirestore(uid: string): Promise<void> {
     const ref = doc(db, 'users', uid, 'bg', 'image');
     const meta = await getDoc(ref);
     if (!meta.exists()) return;
-    const total = Math.min(5, Number(meta.data().total || 0));
+    const total = Math.min(5, Math.max(0, Number(meta.data().total || 0)));
     const batch = writeBatch(db);
     for (let i = 0; i < total; i++) {
       batch.delete(doc(ref, 'chunks', String(i)));

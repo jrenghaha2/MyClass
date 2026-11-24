@@ -220,6 +220,7 @@ function KelasKuApp() {
   // Debounced cloud save timer
   const saveTimerRef = useRef<number | null>(null);
   const isHydratingClassRef = useRef(false);
+  const bgVersionRef = useRef(0);
 
   const t = useCallback((key: string) => translate(state.lang, key), [state.lang]);
 
@@ -258,12 +259,13 @@ function KelasKuApp() {
 
   useEffect(() => {
     if (state.bgImage) {
-      document.documentElement.style.setProperty('--custom-bg-image', `url("${state.bgImage}")`);
       document.body.classList.add('has-bg-image');
     } else {
-      document.documentElement.style.removeProperty('--custom-bg-image');
       document.body.classList.remove('has-bg-image');
     }
+    return () => {
+      document.body.classList.remove('has-bg-image');
+    };
   }, [state.bgImage]);
 
   // Network online/offline listeners
@@ -335,10 +337,12 @@ function KelasKuApp() {
     if (isAutostartDemo) return;
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        bgVersionRef.current += 1;
         setUser(null);
         setIsSuperAdmin(false);
         setClasses([]);
         setActiveClassId(null);
+        setState((prev) => ({ ...prev, bgImage: null }));
         setAuthReady(true);
         return;
       }
@@ -354,10 +358,13 @@ function KelasKuApp() {
       setAuthReady(true);
 
       // Load local background immediately for instant visual continuity
+      const loadVersion = bgVersionRef.current;
       try {
         const cachedBg = localStorage.getItem(bgStorageKey(appUser.uid));
-        if (cachedBg) {
+        if (cachedBg && cachedBg.startsWith('data:image/')) {
           setState((prev) => ({ ...prev, bgImage: cachedBg }));
+        } else {
+          setState((prev) => ({ ...prev, bgImage: null }));
         }
       } catch {
         // ignore
@@ -375,14 +382,22 @@ function KelasKuApp() {
         void writeActivityLog(appUser, 'login');
       }
 
-      // Sync cloud background if local was empty
-      void loadBgFromFirestore(appUser.uid).then((cloudBg) => {
-        if (cloudBg) {
-          setState((prev) => ({ ...prev, bgImage: cloudBg }));
+      // Sync cloud background from Firebase Firestore (source of truth across devices)
+      void loadBgFromFirestore(appUser.uid).then((res) => {
+        if (bgVersionRef.current !== loadVersion || !res.ok) return;
+        if (res.dataUrl) {
+          setState((prev) => ({ ...prev, bgImage: res.dataUrl }));
           try {
-            localStorage.setItem(bgStorageKey(appUser.uid), cloudBg);
+            localStorage.setItem(bgStorageKey(appUser.uid), res.dataUrl);
           } catch {
             // ignore quota
+          }
+        } else {
+          setState((prev) => ({ ...prev, bgImage: null }));
+          try {
+            localStorage.removeItem(bgStorageKey(appUser.uid));
+          } catch {
+            // ignore
           }
         }
       });
@@ -534,7 +549,7 @@ function KelasKuApp() {
         await handleSelectClass(remaining[0].id);
       } else {
         setActiveClassId(null);
-        setState((prev) => buildFreshState(prev.theme, prev.lang));
+        setState((prev) => ({ ...buildFreshState(prev.theme, prev.lang), bgImage: prev.bgImage }));
       }
     }
   };
@@ -935,6 +950,7 @@ function KelasKuApp() {
 
   // Settings Handlers
   const handleSetBackground = async (dataUrl: string) => {
+    bgVersionRef.current += 1;
     setState((prev) => ({ ...prev, bgImage: dataUrl }));
     if (user) {
       try {
@@ -942,11 +958,18 @@ function KelasKuApp() {
       } catch {
         // ignore quota
       }
-      if (!user.isDemo && user.emailVerified) {
+      if (!user.isDemo) {
+        if (!user.emailVerified) {
+          showToast(
+            'Background diterapkan lokal. Verifikasi email agar tersimpan ke Firebase.',
+            'warning'
+          );
+          return;
+        }
         showToast(t('toast_bg_uploading'), 'info');
         try {
           await saveBgToFirestore(user.uid, dataUrl);
-          showToast(t('toast_bg_set'), 'success');
+          showToast('Background berhasil diatur & tersimpan di Firebase!', 'success');
           return;
         } catch {
           showToast(t('toast_bg_local'), 'warning');
@@ -958,6 +981,7 @@ function KelasKuApp() {
   };
 
   const handleClearBackground = async () => {
+    bgVersionRef.current += 1;
     setState((prev) => ({ ...prev, bgImage: null }));
     if (user) {
       try {
@@ -990,9 +1014,11 @@ function KelasKuApp() {
   };
 
   const handleLogout = async () => {
+    bgVersionRef.current += 1;
     if (user?.isDemo) {
       setUser(null);
       setIsSuperAdmin(false);
+      setState((prev) => ({ ...prev, bgImage: null }));
       return;
     }
     if (user) {
@@ -1067,6 +1093,21 @@ function KelasKuApp() {
 
   return (
     <div className="min-h-screen flex flex-col">
+      {state.bgImage && (
+        <div
+          aria-hidden="true"
+          data-testid="custom-bg-layer"
+          className="fixed inset-0 z-0 pointer-events-none overflow-hidden select-none"
+        >
+          <img
+            src={state.bgImage}
+            alt=""
+            className="w-full h-full object-cover scale-105 blur-[2px] brightness-[0.75]"
+          />
+          <div className="absolute inset-0 bg-black/15" />
+        </div>
+      )}
+
       <Toolbar
         user={user}
         isSuperAdmin={isSuperAdmin}
@@ -1091,7 +1132,7 @@ function KelasKuApp() {
         t={t}
       />
 
-      <main className="flex-1 pt-20 md:pt-22 pb-24 md:pb-12">
+      <main className="relative z-10 flex-1 pt-20 md:pt-22 pb-24 md:pb-12">
         {/* Maintenance notice banner visible only to Superadmin */}
         {systemConfig.maintenanceMode && isSuperAdmin && (
           <div className="max-w-[1360px] mx-auto px-3.5 md:px-6 mb-4">

@@ -27,7 +27,7 @@ interface SettingsModalProps {
   t: (key: string) => string;
 }
 
-async function compressImageToJpeg(file: Blob, maxDim: number = 720): Promise<string> {
+async function compressImageToJpeg(file: Blob, maxDim: number = 1280): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
@@ -54,7 +54,15 @@ async function compressImageToJpeg(file: Blob, maxDim: number = 720): Promise<st
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
+        // Step down quality if needed so image stays compact for fast single-chunk Firestore storage
+        let result = canvas.toDataURL('image/jpeg', 0.78);
+        if (result.length > 700000) {
+          result = canvas.toDataURL('image/jpeg', 0.6);
+        }
+        if (result.length > 1500000) {
+          result = canvas.toDataURL('image/jpeg', 0.45);
+        }
+        resolve(result);
       };
       img.src = String(reader.result);
     };
@@ -127,7 +135,7 @@ export function SettingsModal({
         const converted = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.8 });
         blob = Array.isArray(converted) ? converted[0] : converted;
       }
-      const dataUrl = await compressImageToJpeg(blob, 720);
+      const dataUrl = await compressImageToJpeg(blob, 1280);
       await onSetBackground(dataUrl);
     } catch (err) {
       onShowToast(
@@ -218,42 +226,56 @@ export function SettingsModal({
               {t('settings_appearance')}
             </h3>
 
-            <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-primary)]">
-              <div>
-                <div className="text-sm font-semibold text-[var(--text-primary)]">{t('settings_bg')}</div>
-                <div className="text-xs text-[var(--text-muted)]">{t('settings_bg_desc')}</div>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={uploadingBg}
-                  onClick={() => bgFileRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-                >
-                  {uploadingBg ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <ImageIcon className="w-3.5 h-3.5" />
-                  )}
-                  <span>{t('btn_upload_bg')}</span>
-                </button>
-                {state.bgImage && (
+            <div className="p-3.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-primary)] space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">{t('settings_bg')}</div>
+                  <div className="text-xs text-[var(--text-muted)]">{t('settings_bg_desc')}</div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => void onClearBackground()}
-                    className="px-2.5 py-1.5 rounded-xl border border-red-500/30 bg-red-500/10 text-xs font-semibold text-[#dc2626] cursor-pointer"
+                    disabled={uploadingBg}
+                    onClick={() => bgFileRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
                   >
-                    {t('btn_clear_bg')}
+                    {uploadingBg ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5" />
+                    )}
+                    <span>{t('btn_upload_bg')}</span>
                   </button>
-                )}
+                  {state.bgImage && (
+                    <button
+                      type="button"
+                      onClick={() => void onClearBackground()}
+                      className="px-2.5 py-1.5 rounded-xl border border-red-500/30 bg-red-500/10 text-xs font-semibold text-[#dc2626] cursor-pointer"
+                    >
+                      {t('btn_clear_bg')}
+                    </button>
+                  )}
+                </div>
+                <input
+                  ref={bgFileRef}
+                  type="file"
+                  accept="image/*,.heic,.heif"
+                  onChange={handleBgUpload}
+                  className="hidden"
+                />
               </div>
-              <input
-                ref={bgFileRef}
-                type="file"
-                accept="image/*,.heic,.heif"
-                onChange={handleBgUpload}
-                className="hidden"
-              />
+              {state.bgImage && (
+                <div className="relative h-20 w-full rounded-lg overflow-hidden border border-[var(--border-primary)]">
+                  <img
+                    src={state.bgImage}
+                    alt="Pratinjau latar belakang aktif"
+                    className="w-full h-full object-cover"
+                  />
+                  <span className="absolute bottom-1.5 left-2 px-2 py-0.5 rounded-md bg-black/60 text-white text-[10px] font-medium">
+                    Latar aktif · Tersinkronisasi Firebase
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-primary)]">
