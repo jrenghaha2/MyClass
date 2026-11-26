@@ -4,10 +4,13 @@ import {
   AlignCenterHorizontal,
   AlignEndHorizontal,
   AlignStartHorizontal,
+  ArrowLeftRight,
   ArrowUpDown,
   Ban,
   BarChart3,
   Check,
+  Contrast,
+  Dices,
   GripVertical,
   LayoutGrid,
   Lock,
@@ -17,6 +20,7 @@ import {
   UserRound,
   X,
 } from 'lucide-react';
+import { ISOLATED_STORAGE_PREFIX } from '../config/firebase';
 import type { KelasKuState, PovMode, Student, TeacherDeskPos } from '../types/kelasku';
 import {
   computeFormasi,
@@ -25,6 +29,11 @@ import {
   moveTeacherDeskVisual,
 } from '../utils/kelaskuLogic';
 import { AvatarSvg } from './AvatarSvg';
+
+const SESSION_COLOR_STORAGE_KEY = `${ISOLATED_STORAGE_PREFIX}_session_color`;
+const SESSION_FIRST_STORAGE_KEY = `${ISOLATED_STORAGE_PREFIX}_session_first`;
+
+type SessionColorGroup = 'white' | 'black';
 
 export interface ShuffleEvent {
   id: number;
@@ -70,9 +79,100 @@ export function SeatingView({
   const [colsInput, setColsInput] = useState(state.cols);
   const [formasiMode, setFormasiMode] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  const [sessionColorMode, setSessionColorMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SESSION_COLOR_STORAGE_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [firstSessionColor, setFirstSessionColor] = useState<SessionColorGroup | null>(() => {
+    try {
+      const saved = localStorage.getItem(SESSION_FIRST_STORAGE_KEY);
+      return saved === 'white' || saved === 'black' ? saved : null;
+    } catch {
+      return null;
+    }
+  });
+  const [isDrawingSession, setIsDrawingSession] = useState(false);
+  const [drawingPreviewColor, setDrawingPreviewColor] = useState<SessionColorGroup | null>(null);
+  const drawTimersRef = useRef<number[]>([]);
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [isDraggingDesk, setIsDraggingDesk] = useState(false);
   const [dragOverSlot, setDragOverSlot] = useState<string | null>(null);
+
+  const persistFirstSession = useCallback((next: SessionColorGroup | null) => {
+    setFirstSessionColor(next);
+    try {
+      if (next) localStorage.setItem(SESSION_FIRST_STORAGE_KEY, next);
+      else localStorage.removeItem(SESSION_FIRST_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const clearDrawTimers = useCallback(() => {
+    drawTimersRef.current.forEach((id) => window.clearTimeout(id));
+    drawTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => clearDrawTimers();
+  }, [clearDrawTimers]);
+
+  const handleSelectFirstSession = (color: SessionColorGroup) => {
+    clearDrawTimers();
+    setIsDrawingSession(false);
+    setDrawingPreviewColor(null);
+    persistFirstSession(color);
+  };
+
+  const handleSwapSessions = () => {
+    clearDrawTimers();
+    setIsDrawingSession(false);
+    setDrawingPreviewColor(null);
+    persistFirstSession(firstSessionColor === 'black' ? 'white' : 'black');
+  };
+
+  const handleClearSession = () => {
+    clearDrawTimers();
+    setIsDrawingSession(false);
+    setDrawingPreviewColor(null);
+    persistFirstSession(null);
+  };
+
+  const handleDetermineSessionRandom = () => {
+    clearDrawTimers();
+    setIsDrawingSession(true);
+    const finalWinner: SessionColorGroup = Math.random() < 0.5 ? 'white' : 'black';
+    const steps = 6;
+    const stepMs = 80;
+    for (let i = 0; i < steps; i++) {
+      const timerId = window.setTimeout(() => {
+        setDrawingPreviewColor(i % 2 === 0 ? 'white' : 'black');
+      }, i * stepMs);
+      drawTimersRef.current.push(timerId);
+    }
+    const endTimerId = window.setTimeout(() => {
+      setDrawingPreviewColor(null);
+      setIsDrawingSession(false);
+      persistFirstSession(finalWinner);
+    }, steps * stepMs + 40);
+    drawTimersRef.current.push(endTimerId);
+  };
+
+  const toggleSessionColorMode = () => {
+    setSessionColorMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SESSION_COLOR_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   // Shuffle movement tracking state (derived synchronously from shuffleEvent.id so frame 0 uses full 0.85s flight)
   const [settledShuffleId, setSettledShuffleId] = useState<number | null>(null);
@@ -175,11 +275,22 @@ export function SeatingView({
   const visualDesk = getVisualTeacherDeskPos(state.teacherDeskPos, state.pov);
 
   const totalSeats = state.rows * state.cols;
+  const safeCols = Math.max(1, state.cols);
   const indices: number[] = [];
   for (let i = 0; i < totalSeats; i++) indices.push(i);
   if (state.pov !== 'student') indices.reverse();
 
-  const barPct = Math.min(100, (2 / Math.max(1, state.cols)) * 100).toFixed(2);
+  let whiteGroupCount = 0;
+  let blackGroupCount = 0;
+  for (let i = 0; i < totalSeats; i++) {
+    const s = state.seats[i];
+    if (s && !s.disabled && s.studentId && studentMap.has(s.studentId)) {
+      if (i % safeCols % 2 === 0) whiteGroupCount++;
+      else blackGroupCount++;
+    }
+  }
+
+  const barPct = Math.min(100, (2 / safeCols) * 100).toFixed(2);
   const teacherBarWidth = `calc(${barPct}% + 12px)`;
 
   const handleApply = () => {
@@ -468,6 +579,22 @@ export function SeatingView({
 
           <button
             type="button"
+            onClick={toggleSessionColorMode}
+            aria-pressed={sessionColorMode}
+            data-testid="toggle-session-color"
+            title="Warnai bangku Hitam-Putih berselang-seling per lajur untuk kelompok sesi ujian"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+              sessionColorMode
+                ? 'bg-neutral-900 text-white border-neutral-700 dark:bg-white dark:text-neutral-900 dark:border-neutral-300'
+                : 'bg-[var(--bg-secondary)] text-[var(--text-primary)] border-[var(--border-primary)] hover:bg-[var(--bg-card)]'
+            }`}
+          >
+            <Contrast className="w-3.5 h-3.5" />
+            <span>Sesi Ujian</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowStats((v) => !v)}
             aria-expanded={showStats}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-card)] text-[var(--text-primary)] text-xs font-medium cursor-pointer transition-colors"
@@ -477,6 +604,123 @@ export function SeatingView({
           </button>
         </div>
       </div>
+
+      {/* Exam Session Selector ("Tentukan Sesi") */}
+      {sessionColorMode && (() => {
+        const activeFirst = isDrawingSession ? drawingPreviewColor : firstSessionColor;
+        const whiteSessionNum = activeFirst === 'white' ? 1 : activeFirst === 'black' ? 2 : null;
+        const blackSessionNum = activeFirst === 'black' ? 1 : activeFirst === 'white' ? 2 : null;
+
+        return (
+          <div
+            data-testid="session-legend"
+            className="mb-4 px-3.5 py-2 rounded-xl bg-[var(--bg-card)]/95 border border-[var(--border-primary)] shadow-xs flex flex-wrap items-center justify-between gap-2.5 text-xs text-[var(--text-secondary)]"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="session-choice-white"
+                onClick={() => handleSelectFirstSession('white')}
+                title="Klik untuk menjadikan kelompok Putih sebagai Sesi 1"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
+                  whiteSessionNum === 1
+                    ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)] text-[var(--text-primary)] shadow-2xs'
+                    : 'bg-[var(--bg-secondary)]/70 border-[var(--border-primary)] hover:border-[var(--border-secondary)] text-[var(--text-primary)]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="w-3.5 h-3.5 rounded-sm bg-white border border-neutral-400 shadow-2xs shrink-0"
+                />
+                <strong className="font-semibold">Putih</strong>
+                <span className="font-mono-num text-[var(--text-muted)]">· {whiteGroupCount}</span>
+                {whiteSessionNum !== null && (
+                  <span
+                    data-testid="session-badge-white"
+                    className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold leading-none ${
+                      whiteSessionNum === 1
+                        ? 'bg-[var(--accent-primary)] text-white'
+                        : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border border-[var(--border-primary)]'
+                    }`}
+                  >
+                    Sesi {whiteSessionNum}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="session-choice-black"
+                onClick={() => handleSelectFirstSession('black')}
+                title="Klik untuk menjadikan kelompok Hitam sebagai Sesi 1"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
+                  blackSessionNum === 1
+                    ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)] text-[var(--text-primary)] shadow-2xs'
+                    : 'bg-[var(--bg-secondary)]/70 border-[var(--border-primary)] hover:border-[var(--border-secondary)] text-[var(--text-primary)]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="w-3.5 h-3.5 rounded-sm bg-[#18181b] border border-neutral-500 shadow-2xs shrink-0"
+                />
+                <strong className="font-semibold">Hitam</strong>
+                <span className="font-mono-num text-[var(--text-muted)]">· {blackGroupCount}</span>
+                {blackSessionNum !== null && (
+                  <span
+                    data-testid="session-badge-black"
+                    className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold leading-none ${
+                      blackSessionNum === 1
+                        ? 'bg-[var(--accent-primary)] text-white'
+                        : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border border-[var(--border-primary)]'
+                    }`}
+                  >
+                    Sesi {blackSessionNum}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 ml-auto sm:ml-0">
+              <button
+                type="button"
+                data-testid="btn-determine-session"
+                onClick={handleDetermineSessionRandom}
+                disabled={isDrawingSession}
+                title="Acak warna mana yang menjadi Sesi 1 dan Sesi 2"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-70 text-white font-semibold cursor-pointer transition-colors shadow-2xs"
+              >
+                <Dices className={`w-3.5 h-3.5 ${isDrawingSession ? 'animate-spin' : ''}`} />
+                <span>{isDrawingSession ? 'Mengundi...' : 'Tentukan Sesi'}</span>
+              </button>
+
+              {firstSessionColor !== null && !isDrawingSession && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="btn-swap-session"
+                    onClick={handleSwapSessions}
+                    title="Tukar Sesi 1 dan Sesi 2"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-card)] text-[var(--text-primary)] font-medium cursor-pointer transition-colors"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Tukar</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-clear-session"
+                    onClick={handleClearSession}
+                    aria-label="Reset penentuan sesi"
+                    title="Reset penentuan sesi"
+                    className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)] cursor-pointer transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Stats Strip */}
       {showStats && (
@@ -591,9 +835,87 @@ export function SeatingView({
                   );
                 }
 
+                const colIdx = seatIdx % safeCols;
+                const sessionGroup: 1 | 2 = colIdx % 2 === 0 ? 1 : 2;
+                const isSessionWhite = sessionColorMode && sessionGroup === 1;
+                const isSessionBlack = sessionColorMode && sessionGroup === 2;
+
+                const seatSurfaceClass = seat.disabled
+                  ? 'border-dashed border-2 border-[var(--border-secondary)] opacity-55 hover:opacity-85 hover:border-[var(--accent-primary)] bg-transparent'
+                  : sessionColorMode
+                    ? `${
+                        isSessionWhite
+                          ? 'bg-white/95 text-neutral-900 border-neutral-300 hover:bg-white'
+                          : 'bg-[#18181b]/95 text-neutral-50 border-neutral-700 hover:bg-[#232328]'
+                      } ${
+                        isHighlighted || isHoveredTarget
+                          ? 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/65 shadow-md'
+                          : isHoveredOrigin
+                            ? 'border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35'
+                            : seat.locked
+                              ? 'border-[var(--seat-locked-border)] ring-2 ring-amber-400/55 shadow-sm'
+                              : 'shadow-sm'
+                      }`
+                    : isHighlighted || isHoveredTarget
+                      ? 'bg-[var(--seat-highlight-bg)] border-[var(--seat-highlight-border)] ring-2 ring-[var(--accent-primary)]/35 shadow-md'
+                      : isHoveredOrigin
+                        ? 'bg-[var(--bg-card)] border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/20'
+                        : seat.locked
+                          ? 'bg-[var(--seat-locked-bg)] border-[var(--seat-locked-border)] shadow-xs'
+                          : 'bg-[var(--bg-card)] border-[var(--border-primary)] hover:border-[var(--border-secondary)] hover:bg-[var(--bg-card-hover)] shadow-xs';
+
+                const seatNumberColorClass =
+                  !seat.disabled && isSessionWhite
+                    ? 'text-neutral-500'
+                    : !seat.disabled && isSessionBlack
+                      ? 'text-neutral-400'
+                      : 'text-[var(--text-muted)]';
+
+                const studentNameColorClass = isSessionWhite
+                  ? 'text-neutral-900 font-semibold'
+                  : isSessionBlack
+                    ? 'text-neutral-50 font-semibold'
+                    : 'text-[var(--text-primary)] font-medium';
+
+                const emptyLabelColorClass =
+                  !seat.disabled && isSessionWhite
+                    ? 'text-neutral-500 italic'
+                    : !seat.disabled && isSessionBlack
+                      ? 'text-neutral-400 italic'
+                      : 'text-[var(--text-muted)] italic';
+
+                const flyingCardClass = isMovingNow
+                  ? `${
+                      isSessionWhite
+                        ? 'bg-white/95'
+                        : isSessionBlack
+                          ? 'bg-[#18181b]/95'
+                          : 'bg-[var(--bg-card)]/95'
+                    } shadow-lg ring-1 ring-[var(--accent-primary)]/55 px-1 py-1`
+                  : '';
+
+                const seatSessionAttr =
+                  !sessionColorMode || seat.disabled
+                    ? 'off'
+                    : firstSessionColor === null
+                      ? 'unassigned'
+                      : (firstSessionColor === 'white' && isSessionWhite) ||
+                          (firstSessionColor === 'black' && isSessionBlack)
+                        ? '1'
+                        : '2';
+
                 return (
                   <div
                     key={`seat-${seatIdx}`}
+                    data-seat-number={seatIdx + 1}
+                    data-seat-color={
+                      sessionColorMode && !seat.disabled
+                        ? isSessionWhite
+                          ? 'white'
+                          : 'black'
+                        : 'off'
+                    }
+                    data-session={seatSessionAttr}
                     ref={(el) => {
                       seatRefs.current[seatIdx] = el;
                     }}
@@ -611,17 +933,7 @@ export function SeatingView({
                           : isMovingNow
                             ? 'z-[30]'
                             : 'z-0'
-                    } ${
-                      seat.disabled
-                        ? 'border-dashed border-2 border-[var(--border-secondary)] opacity-55 hover:opacity-85 hover:border-[var(--accent-primary)] bg-transparent'
-                        : isHighlighted || isHoveredTarget
-                          ? 'bg-[var(--seat-highlight-bg)] border-[var(--seat-highlight-border)] ring-2 ring-[var(--accent-primary)]/35 shadow-md'
-                          : isHoveredOrigin
-                            ? 'bg-[var(--bg-card)] border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/20'
-                            : seat.locked
-                              ? 'bg-[var(--seat-locked-bg)] border-[var(--seat-locked-border)] shadow-xs'
-                              : 'bg-[var(--bg-card)] border-[var(--border-primary)] hover:border-[var(--border-secondary)] hover:bg-[var(--bg-card-hover)] shadow-xs'
-                    }`}
+                    } ${seatSurfaceClass}`}
                   >
                     <button
                       type="button"
@@ -650,7 +962,9 @@ export function SeatingView({
                       }
                       className="w-full h-full flex flex-col items-center justify-center gap-1.5 cursor-pointer text-center"
                     >
-                      <span className="absolute top-1.5 left-2 text-[10px] font-mono-num font-semibold text-[var(--text-muted)]">
+                      <span
+                        className={`absolute top-1.5 left-2 text-[10px] font-mono-num font-semibold ${seatNumberColorClass}`}
+                      >
                         {seatIdx + 1}
                       </span>
 
@@ -667,7 +981,7 @@ export function SeatingView({
                         <span
                           data-testid={`seat-moved-from-${seatIdx + 1}`}
                           title={`Pindah dari kursi #${moveInfo.fromSeat + 1} ke #${seatIdx + 1}`}
-                          className="absolute top-1.5 right-1.5 px-1 py-0.5 rounded-md bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] text-[9px] font-mono-num font-bold leading-none"
+                          className="absolute top-1.5 right-1.5 px-1 py-0.5 rounded-md bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] text-[9px] font-mono-num font-bold leading-none"
                         >
                           ← #{moveInfo.fromSeat + 1}
                         </span>
@@ -690,14 +1004,12 @@ export function SeatingView({
                               ease: [0.22, 1, 0.36, 1],
                             },
                           }}
-                          className={`mt-2 w-full flex flex-col items-center justify-center gap-1 rounded-xl transition-shadow ${
-                            isMovingNow
-                              ? 'bg-[var(--bg-card)]/95 shadow-lg ring-1 ring-[var(--accent-primary)]/45 px-1 py-1'
-                              : ''
-                          }`}
+                          className={`mt-2 w-full flex flex-col items-center justify-center gap-1 rounded-xl transition-shadow ${flyingCardClass}`}
                         >
                           <AvatarSvg gender={student.gender} size={40} />
-                          <p className="text-[11px] md:text-xs leading-tight break-words w-full line-clamp-2 font-medium text-[var(--text-primary)]">
+                          <p
+                            className={`text-[11px] md:text-xs leading-tight break-words w-full line-clamp-2 ${studentNameColorClass}`}
+                          >
                             {student.name}
                           </p>
                         </motion.div>
@@ -706,7 +1018,9 @@ export function SeatingView({
                           <div className="mt-2">
                             <AvatarSvg gender={null} size={40} />
                           </div>
-                          <p className="text-[11px] md:text-xs leading-tight break-words w-full line-clamp-2 text-[var(--text-muted)] italic">
+                          <p
+                            className={`text-[11px] md:text-xs leading-tight break-words w-full line-clamp-2 ${emptyLabelColorClass}`}
+                          >
                             {seat.disabled ? '— —' : t('opt_absent')}
                           </p>
                         </>
