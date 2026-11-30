@@ -516,6 +516,55 @@ export async function deleteBgFromFirestore(uid: string): Promise<void> {
   }
 }
 
+export async function loadGenderTrainingFromFirestore(
+  uid: string
+): Promise<{ ok: true; entries: Record<string, 'male' | 'female'> } | { ok: false }> {
+  try {
+    const ref = doc(db, 'users', uid, 'aiTraining', 'gender');
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return { ok: true, entries: {} };
+    const raw = snap.data().entries;
+    const entries: Record<string, 'male' | 'female'> = {};
+    if (raw && typeof raw === 'object') {
+      Object.entries(raw as Record<string, unknown>)
+        .slice(0, 500)
+        .forEach(([k, v]) => {
+          const key = k.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 80);
+          if (key && (v === 'male' || v === 'female')) {
+            entries[key] = v;
+          }
+        });
+    }
+    return { ok: true, entries };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function saveGenderTrainingToFirestore(
+  uid: string,
+  entries: Record<string, 'male' | 'female'>
+): Promise<void> {
+  const path = `users/${uid}/aiTraining/gender`;
+  const bounded: Record<string, 'male' | 'female'> = {};
+  Object.entries(entries)
+    .slice(0, 500)
+    .forEach(([k, v]) => {
+      const key = k.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 80);
+      if (key && (v === 'male' || v === 'female')) {
+        bounded[key] = v;
+      }
+    });
+  try {
+    await setDoc(doc(db, 'users', uid, 'aiTraining', 'gender'), {
+      entries: bounded,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 export async function writeActivityLog(
   user: AppUser,
   type: ActivityLogType,

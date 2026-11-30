@@ -7,6 +7,7 @@ import {
   testFirestoreConnection,
 } from './config/firebase';
 import { translate } from './data/kelaskuData';
+import { normalizeTrainingKey } from './services/aiService';
 import {
   checkAndSetSuperAdmin,
   createUserClass,
@@ -22,9 +23,11 @@ import {
   loadAttendanceAndNilaiForDate,
   loadBgFromFirestore,
   loadClassState,
+  loadGenderTrainingFromFirestore,
   saveAttendanceAndNilai,
   saveBgToFirestore,
   saveClassState,
+  saveGenderTrainingToFirestore,
   writeActivityLog,
 } from './services/firestoreService';
 import type {
@@ -78,6 +81,32 @@ const STATE_STORAGE_KEY = `${ISOLATED_STORAGE_PREFIX}_state`;
 
 function bgStorageKey(uid: string): string {
   return `${ISOLATED_STORAGE_PREFIX}_bg_${uid}`;
+}
+
+function genderTrainingStorageKey(uid: string): string {
+  return `${ISOLATED_STORAGE_PREFIX}_gender_training_${uid}`;
+}
+
+function loadCachedGenderTraining(uid: string): Record<string, Gender> {
+  try {
+    const raw = localStorage.getItem(genderTrainingStorageKey(uid));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const clean: Record<string, Gender> = {};
+    if (parsed && typeof parsed === 'object') {
+      Object.entries(parsed)
+        .slice(0, 500)
+        .forEach(([k, v]) => {
+          const key = normalizeTrainingKey(k);
+          if (key && (v === 'male' || v === 'female')) {
+            clean[key] = v;
+          }
+        });
+    }
+    return clean;
+  } catch {
+    return {};
+  }
 }
 
 function loadCachedPreferences(): { theme: 'light' | 'dark'; lang: LangCode } {
@@ -217,10 +246,16 @@ function KelasKuApp() {
     demoRef.current?.sampleNilai ?? {}
   );
 
+  // AI Gender Training memory (synced per-user to Firebase Firestore)
+  const [genderTraining, setGenderTraining] = useState<Record<string, Gender>>(() =>
+    isAutostartDemo ? loadCachedGenderTraining('demo-superadmin') : {}
+  );
+
   // Debounced cloud save timer
   const saveTimerRef = useRef<number | null>(null);
   const isHydratingClassRef = useRef(false);
   const bgVersionRef = useRef(0);
+  const trainingVersionRef = useRef(0);
 
   const t = useCallback((key: string) => translate(state.lang, key), [state.lang]);
 
@@ -338,10 +373,12 @@ function KelasKuApp() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         bgVersionRef.current += 1;
+        trainingVersionRef.current += 1;
         setUser(null);
         setIsSuperAdmin(false);
         setClasses([]);
         setActiveClassId(null);
+        setGenderTraining({});
         setState((prev) => ({ ...prev, bgImage: null }));
         setAuthReady(true);
         return;
@@ -381,6 +418,19 @@ function KelasKuApp() {
         void ensureUserDocument(appUser).catch(() => {});
         void writeActivityLog(appUser, 'login');
       }
+
+      // Load cached AI gender training immediately, then sync from Firestore
+      const trainingLoadVersion = trainingVersionRef.current;
+      setGenderTraining(loadCachedGenderTraining(appUser.uid));
+      void loadGenderTrainingFromFirestore(appUser.uid).then((res) => {
+        if (trainingVersionRef.current !== trainingLoadVersion || !res.ok) return;
+        setGenderTraining(res.entries);
+        try {
+          localStorage.setItem(genderTrainingStorageKey(appUser.uid), JSON.stringify(res.entries));
+        } catch {
+          // ignore
+        }
+      });
 
       // Sync cloud background from Firebase Firestore (source of truth across devices)
       void loadBgFromFirestore(appUser.uid).then((res) => {
@@ -625,15 +675,100 @@ function KelasKuApp() {
     });
   };
 
+  const persistGenderTraining = useCallback(
+    (updater: (prev: Record<string, Gender>) => Record<string, Gender>) => {
+      trainingVersionRef.current += 1;
+      setGenderTraining((prev) => {
+        const rawNext = updater(prev);
+        // Keep up to 500 most recent entries
+        const pairs = Object.entries(rawNext).slice(-500);
+        const bounded: Record<string, Gender> = {};
+        pairs.forEach(([k, v]) => {
+          const key = normalizeTrainingKey(k);
+          if (key && (v === 'male' || v === 'female')) {
+            bounded[key] = v;
+          }
+        });
+        const uid = user?.uid || (isAutostartDemo ? 'demo-superadmin' : null);
+        if (uid) {
+          try {
+            localStorage.setItem(genderTrainingStorageKey(uid), JSON.stringify(bounded));
+          } catch {
+            // ignore quota
+          }
+        }
+        if (user && !user.isDemo && user.emailVerified) {
+          void saveGenderTrainingToFirestore(user.uid, bounded).catch(() => {});
+        }
+        return bounded;
+      });
+    },
+    [user, isAutostartDemo]
+  );
+
+  const handleSaveTrainingEntry = useCallback(
+    (name: string, gender: Gender) => {
+      const key = normalizeTrainingKey(name);
+      if (!key) return;
+      persistGenderTraining((prev) => ({ ...prev, [key]: gender }));
+    },
+    [persistGenderTraining]
+  );
+
+  const handleDeleteTrainingEntry = useCallback(
+    (nameKey: string) => {
+      const key = normalizeTrainingKey(nameKey);
+      persistGenderTraining((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    [persistGenderTraining]
+  );
+
+  const handleTrainFromClass = useCallback(() => {
+    if (state.students.length === 0) {
+      showToast('Belum ada siswa di kelas ini untuk dipelajari.', 'info');
+      return;
+    }
+    persistGenderTraining((prev) => {
+      const next = { ...prev };
+      state.students.forEach((s) => {
+        const key = normalizeTrainingKey(s.name);
+        if (key) next[key] = s.gender;
+      });
+      return next;
+    });
+    showToast(
+      `AI mempelajari ${state.students.length} nama siswa dari kelas ini dan menyimpannya ke cloud.`,
+      'success'
+    );
+  }, [state.students, persistGenderTraining, showToast]);
+
+  const handleClearTraining = useCallback(async () => {
+    const ok = await requestConfirm({
+      title: 'Hapus Semua Data Latihan AI',
+      message: 'Semua contoh nama yang sudah dipelajari AI akan dihapus. Lanjutkan?',
+      confirmLabel: 'Hapus',
+      danger: true,
+    });
+    if (!ok) return;
+    persistGenderTraining(() => ({}));
+    showToast('Data latihan AI berhasil dikosongkan.', 'info');
+  }, [persistGenderTraining, showToast]);
+
   const handleToggleSeatGender = (seatIdx: number) => {
     const stuId = state.seats[seatIdx]?.studentId;
     if (!stuId) return;
+    const target = state.students.find((s) => s.id === stuId);
+    if (!target) return;
+    const nextGender: Gender = target.gender === 'male' ? 'female' : 'male';
     updateState((prev) => ({
       ...prev,
-      students: prev.students.map((s) =>
-        s.id === stuId ? { ...s, gender: s.gender === 'male' ? 'female' : 'male' } : s
-      ),
+      students: prev.students.map((s) => (s.id === stuId ? { ...s, gender: nextGender } : s)),
     }));
+    handleSaveTrainingEntry(target.name, nextGender);
   };
 
   const handleChangeTeacherDeskPos = (pos: TeacherDeskPos) => {
@@ -659,6 +794,7 @@ function KelasKuApp() {
   };
 
   const handleUpdateStudent = (id: string, name: string, gender: Gender, status: StudentStatus) => {
+    const prevStudent = state.students.find((s) => s.id === id);
     updateState((prev) => {
       const nextStudents = prev.students.map((s) =>
         s.id === id ? { ...s, name, gender, status } : s
@@ -677,6 +813,10 @@ function KelasKuApp() {
       }
       return { ...prev, students: nextStudents, seats: nextSeats };
     });
+    // Auto-learn whenever teacher corrects a student's gender
+    if (prevStudent && prevStudent.gender !== gender) {
+      handleSaveTrainingEntry(name, gender);
+    }
     showToast(t('toast_student_updated'), 'success');
   };
 
@@ -1233,6 +1373,7 @@ function KelasKuApp() {
         open={studentsOpen}
         state={state}
         maxStudentsPerClass={systemConfig.maxStudentsPerClass}
+        genderTraining={genderTraining}
         onClose={() => setStudentsOpen(false)}
         onAddStudent={handleAddStudent}
         onUpdateStudent={handleUpdateStudent}
@@ -1243,6 +1384,10 @@ function KelasKuApp() {
         onSortStudents={handleSortStudents}
         onBulkSync={handleBulkSync}
         onApplyAiGenders={handleApplyAiGenders}
+        onSaveTrainingEntry={handleSaveTrainingEntry}
+        onDeleteTrainingEntry={handleDeleteTrainingEntry}
+        onTrainFromClass={handleTrainFromClass}
+        onClearTraining={() => void handleClearTraining()}
         onShowToast={showToast}
         t={t}
       />

@@ -131,6 +131,16 @@
         "updatedBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["maintenanceMode", "maxClassesPerUser", "maxStudentsPerClass", "updatedAt", "updatedBy"]
+    },
+    "GenderTrainingDoc": {
+      "title": "GenderTrainingDoc",
+      "description": "User-trained name-to-gender corrections and few-shot examples for Gemini AI.",
+      "type": "object",
+      "properties": {
+        "entries": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["entries", "updatedAt"]
     }
   },
   "firestore": {
@@ -165,6 +175,10 @@
     "/users/{userId}/bg/{docId}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/BgImageChunk" },
       "description": "Chunked base64 image payload for custom background."
+    },
+    "/users/{userId}/aiTraining/{docId}": {
+      "schema": { "$ref": "#/entities/GenderTrainingDoc" },
+      "description": "User-trained name-to-gender corrections synced for Gemini AI (docId: gender)."
     },
     "/logs/{logId}": {
       "schema": { "$ref": "#/entities/ActivityLog" },

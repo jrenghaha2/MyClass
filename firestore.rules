@@ -130,6 +130,13 @@ service cloud.firestore {
         && data.data is string && data.data.size() >= 1 && data.data.size() <= 850000;
     }
 
+    function isValidGenderTraining(data) {
+      return data.keys().hasAll(['entries', 'updatedAt'])
+        && data.keys().hasOnly(['entries', 'updatedAt'])
+        && data.entries is map && data.entries.size() <= 500
+        && data.updatedAt is timestamp;
+    }
+
     function isValidActivityLog(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'type', 'detail', 'ts'])
         && data.keys().hasOnly(['uid', 'displayName', 'email', 'type', 'detail', 'ts'])
@@ -321,6 +328,25 @@ service cloud.firestore {
             );
           allow delete: if isVerified() && isValidId(userId) && docId == 'image' && isValidId(chunkId) && (isOwner(userId) || isSuperAdmin());
         }
+      }
+
+      // ─── /users/{userId}/aiTraining/{docId} ───
+      match /aiTraining/{docId} {
+        allow get: if isValidId(userId) && docId == 'gender' && (isOwner(userId) || isSuperAdmin());
+        allow create: if isVerified()
+          && isValidId(userId) && docId == 'gender'
+          && isValidGenderTraining(incoming())
+          && incoming().updatedAt == request.time
+          && isOwner(userId);
+        allow update: if isVerified()
+          && isValidId(userId) && docId == 'gender'
+          && isValidGenderTraining(incoming())
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['entries', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(userId) && docId == 'gender' && (isOwner(userId) || isSuperAdmin());
       }
     }
 

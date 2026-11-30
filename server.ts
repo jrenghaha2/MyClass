@@ -33,11 +33,44 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface GenderTrainingExample {
+  name: string;
+  gender: 'male' | 'female';
+}
+
+function sanitizeTrainingExamples(raw: unknown): GenderTrainingExample[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GenderTrainingExample[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { name?: unknown; gender?: unknown };
+    if (typeof rec.name !== 'string' || typeof rec.gender !== 'string') continue;
+    const name = rec.name.replace(/\s+/g, ' ').trim().slice(0, 80);
+    const gender = rec.gender.trim().toLowerCase();
+    if (!name || (gender !== 'male' && gender !== 'female')) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, gender });
+    if (out.length >= 80) break;
+  }
+  return out;
+}
+
 async function classifyNamesWithGemini(
   ai: GoogleGenAI,
-  cleanedNames: string[]
+  cleanedNames: string[],
+  examples: GenderTrainingExample[] = []
 ): Promise<{ results: Record<string, 'male' | 'female'>; model: string }> {
-  const prompt = `Tentukan jenis kelamin ("male" atau "female") untuk setiap nama siswa berikut (banyak di antaranya nama Indonesia, Arab, Jawa, Sunda, Bali, Jepang, atau internasional). Jawab setiap nama secara akurat berdasarkan konteks budaya nama.\n\nDaftar nama:\n${cleanedNames.map((n, i) => `${i + 1}. ${n}`).join('\n')}`;
+  const fewShotSection =
+    examples.length > 0
+      ? `\n\nData latihan dari guru (JADIKAN ACUAN UTAMA — jika nama persis sama atau memiliki pola/kata nama serupa, ikuti klasifikasi guru ini):\n${examples
+          .map((ex) => `- ${ex.name} => ${ex.gender}`)
+          .join('\n')}`
+      : '';
+
+  const prompt = `Tentukan jenis kelamin ("male" atau "female") untuk setiap nama siswa berikut. Analisis seluruh kata dalam nama lengkap (nama depan, tengah, dan belakang), terutama untuk nama khas Indonesia (Jawa, Sunda, Bali, Batak, Minang, Bugis, Arab-Indonesia, Tionghoa-Indonesia, dan internasional).${fewShotSection}\n\nDaftar nama yang harus diklasifikasikan:\n${cleanedNames.map((n, i) => `${i + 1}. ${n}`).join('\n')}`;
 
   const schema = {
     type: Type.ARRAY,
@@ -55,7 +88,7 @@ async function classifyNamesWithGemini(
   };
 
   const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; delayBeforeMs: number }> = [
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 0 },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM, delayBeforeMs: 0 },
     { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 900 },
     { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 400 },
   ];
@@ -72,7 +105,7 @@ async function classifyNamesWithGemini(
         contents: prompt,
         config: {
           systemInstruction:
-            'You are a precise name-gender classifier for school classroom rosters (especially Indonesian, Javanese, Sundanese, Arabic, and international student names). For every input name, return exactly the original name string and its most likely gender as strictly "male" or "female".',
+            'You are an expert Indonesian school roster name-gender classifier (Indonesian, Javanese, Sundanese, Balinese, Arabic-Indonesian, Batak, Minang, Chinese-Indonesian, and international names). Carefully inspect EVERY word in a full name (first, middle, and last name). Pay close attention to gender markers in compound Indonesian names: e.g., unisex first names like Rizky/Rizki, Dwi, Tri, Eka, Nur, Cahya, Aulia, Kurnia, Agung, Adi, Wahyu, Fajar, Indah must be disambiguated using middle/last names (Putra/Pratama/Saputra/Maulana/Hidayat/Ramadhan/Fauzan/Akbar/Nugroho/Santoso -> male; Putri/Pratiwi/Saputri/Ayu/Dewi/Wulandari/Rahayu/Lestari/Azzahra/Nabila/Salsabila/Safitri/Ramadhani/Amalia/Fitriani -> female), Balinese prefixes (I Putu/I Made/I Nyoman/I Ketut/Ida Bagus -> male; Ni Putu/Ni Luh/Ni Made/Ni Ketut/Ida Ayu -> female), and Arabic markers (Muhammad/M./Muh./Ahmad/Achmad/Abdul -> male; Siti/Aisyah/Fatimah/Zahra/Khairunnisa -> female). Always prioritize the teacher-provided training examples when present. Return every input name verbatim with strictly "male" or "female".',
           thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
           responseMimeType: 'application/json',
           responseSchema: schema,
@@ -153,6 +186,8 @@ async function createServer() {
       return;
     }
 
+    const examples = sanitizeTrainingExamples(req.body?.examples);
+
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -163,7 +198,7 @@ async function createServer() {
     }
 
     try {
-      const { results, model } = await classifyNamesWithGemini(ai, cleanedNames);
+      const { results, model } = await classifyNamesWithGemini(ai, cleanedNames, examples);
       res.json({ results, model });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Gagal menghubungi Gemini AI.';

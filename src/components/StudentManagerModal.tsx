@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowDownAZ,
+  Brain,
   CheckCircle2,
   ListFilter,
   Loader2,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
   Sparkles,
@@ -24,6 +26,7 @@ interface StudentManagerModalProps {
   open: boolean;
   state: KelasKuState;
   maxStudentsPerClass: number;
+  genderTraining: Record<string, Gender>;
   onClose: () => void;
   onAddStudent: (name: string, gender: Gender, status: StudentStatus) => void;
   onUpdateStudent: (id: string, name: string, gender: Gender, status: StudentStatus) => void;
@@ -34,6 +37,10 @@ interface StudentManagerModalProps {
   onSortStudents: (mode: 'alpha' | 'status') => void;
   onBulkSync: (rawLines: string, genderOverrides: Record<string, Gender>) => void;
   onApplyAiGenders: (genderMap: Record<string, Gender>) => number;
+  onSaveTrainingEntry: (name: string, gender: Gender) => void;
+  onDeleteTrainingEntry: (nameKey: string) => void;
+  onTrainFromClass: () => void;
+  onClearTraining: () => void;
   onShowToast: (message: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
   t: (key: string) => string;
 }
@@ -42,6 +49,7 @@ export function StudentManagerModal({
   open,
   state,
   maxStudentsPerClass,
+  genderTraining,
   onClose,
   onAddStudent,
   onUpdateStudent,
@@ -52,10 +60,14 @@ export function StudentManagerModal({
   onSortStudents,
   onBulkSync,
   onApplyAiGenders,
+  onSaveTrainingEntry,
+  onDeleteTrainingEntry,
+  onTrainFromClass,
+  onClearTraining,
   onShowToast,
   t,
 }: StudentManagerModalProps) {
-  const [activeTab, setActiveTab] = useState<'list' | 'add' | 'bulk'>('list');
+  const [activeTab, setActiveTab] = useState<'list' | 'add' | 'bulk' | 'train'>('list');
   const [search, setSearch] = useState('');
 
   // Single add form
@@ -69,6 +81,11 @@ export function StudentManagerModal({
   const [bulkText, setBulkText] = useState('');
   const [bulkUseAi, setBulkUseAi] = useState(true);
   const [savingBulk, setSavingBulk] = useState(false);
+
+  // AI Training form
+  const [trainName, setTrainName] = useState('');
+  const [trainGender, setTrainGender] = useState<Gender>('male');
+  const [trainSearch, setTrainSearch] = useState('');
 
   // AI batch fix on student list
   const [fixingAllAi, setFixingAllAi] = useState(false);
@@ -110,7 +127,7 @@ export function StudentManagerModal({
     }
     setLoadingFn(true);
     try {
-      const results = await detectGendersWithGemini([clean]);
+      const results = await detectGendersWithGemini([clean], genderTraining);
       const detected =
         results[clean] ||
         Object.entries(results).find(([k]) => k.toLowerCase() === clean.toLowerCase())?.[1];
@@ -138,7 +155,7 @@ export function StudentManagerModal({
     setFixingAllAi(true);
     try {
       const names = state.students.map((s) => s.name);
-      const results = await detectGendersWithGemini(names);
+      const results = await detectGendersWithGemini(names, genderTraining);
       const updated = onApplyAiGenders(results);
       if (updated > 0) {
         onShowToast(`Gemini AI: ${updated} ${t('toast_fix_gender')}`, 'success');
@@ -183,7 +200,7 @@ export function StudentManagerModal({
     if (bulkUseAi && newNames.length > 0) {
       setSavingBulk(true);
       try {
-        overrides = await detectGendersWithGemini(newNames.slice(0, 100));
+        overrides = await detectGendersWithGemini(newNames.slice(0, 100), genderTraining);
       } catch (err) {
         onShowToast(
           `${err instanceof Error ? err.message : 'Deteksi AI dilewati.'} Daftar tetap disimpan.`,
@@ -251,25 +268,37 @@ export function StudentManagerModal({
         </div>
 
         {/* Tabs */}
-        <div className="flex border-b border-[var(--border-primary)] bg-[var(--bg-secondary)] px-4 pt-2 gap-1" role="tablist">
+        <div className="flex flex-wrap sm:flex-nowrap border-b border-[var(--border-primary)] bg-[var(--bg-secondary)] px-3 sm:px-4 pt-2 gap-1" role="tablist">
           {[
-            { id: 'list' as const, label: t('stab_list') },
-            { id: 'add' as const, label: t('stab_add') },
-            { id: 'bulk' as const, label: t('stab_bulk') },
+            { id: 'list' as const, label: t('stab_list'), badge: null },
+            { id: 'add' as const, label: t('stab_add'), badge: null },
+            { id: 'bulk' as const, label: t('stab_bulk'), badge: null },
+            {
+              id: 'train' as const,
+              label: 'Latih AI',
+              badge: Object.keys(genderTraining).length,
+            },
           ].map((tab) => (
             <button
               key={tab.id}
               type="button"
               role="tab"
+              data-testid={`student-tab-${tab.id}`}
               aria-selected={activeTab === tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2 text-xs font-semibold rounded-t-xl border-b-2 transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1 px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-semibold rounded-t-xl border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === tab.id
                   ? 'border-[var(--accent-primary)] text-[var(--accent-primary)] bg-[var(--bg-card)]'
                   : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              {tab.label}
+              {tab.id === 'train' && <Brain className="w-3.5 h-3.5" />}
+              <span>{tab.label}</span>
+              {tab.badge !== null && tab.badge > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono-num bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] leading-none">
+                  {tab.badge}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -548,6 +577,169 @@ export function StudentManagerModal({
               </button>
             </div>
           )}
+
+          {activeTab === 'train' && (() => {
+            const trainingList = Object.entries(genderTraining)
+              .filter(([name]) =>
+                trainSearch.trim() ? name.includes(trainSearch.trim().toLowerCase()) : true
+              )
+              .sort(([a], [b]) => a.localeCompare(b));
+            const totalLearned = Object.keys(genderTraining).length;
+
+            const handleAddTrainingSubmit = (e: React.FormEvent) => {
+              e.preventDefault();
+              const clean = sanitizeText(trainName, 80);
+              if (!clean) {
+                onShowToast('Masukkan nama yang ingin dilatihkan ke AI.', 'warning');
+                return;
+              }
+              onSaveTrainingEntry(clean, trainGender);
+              setTrainName('');
+              onShowToast(
+                `AI mengingat "${clean}" = ${trainGender === 'female' ? t('opt_female') : t('opt_male')}.`,
+                'success'
+              );
+            };
+
+            return (
+              <div className="space-y-4">
+                {/* Explanation + 1-click learn from current class */}
+                <div className="rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-primary)] p-3.5 space-y-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <Brain className="w-4 h-4 text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                    <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                      Setiap koreksi gender siswa otomatis diingat AI dan ikut dikirim sebagai contoh acuan ke{' '}
+                      <strong className="text-[var(--text-primary)]">Gemini AI</strong> (tersimpan aman di akun Firebase kamu).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="btn-train-from-class"
+                      disabled={state.students.length === 0}
+                      onClick={onTrainFromClass}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Pelajari Semua Siswa Kelas Ini ({state.students.length})</span>
+                    </button>
+                    {totalLearned > 0 && (
+                      <button
+                        type="button"
+                        data-testid="btn-clear-training"
+                        onClick={onClearTraining}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[#dc2626]/35 text-[#dc2626] hover:bg-[#dc2626]/10 text-xs font-medium cursor-pointer ml-auto"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Hapus Semua</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Manual add training entry form */}
+                <form onSubmit={handleAddTrainingSubmit} className="flex flex-wrap sm:flex-nowrap gap-2">
+                  <input
+                    type="text"
+                    data-testid="input-train-name"
+                    value={trainName}
+                    onChange={(e) => setTrainName(e.target.value)}
+                    placeholder="Contoh: Rizky Aulia, Dwi Prasetyo..."
+                    maxLength={80}
+                    className="flex-1 min-w-[180px] px-3 py-2 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-input)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                  <select
+                    aria-label="Gender latihan"
+                    data-testid="select-train-gender"
+                    value={trainGender}
+                    onChange={(e) => setTrainGender(e.target.value as Gender)}
+                    className="px-3 py-2 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-input)] text-sm text-[var(--text-primary)]"
+                  >
+                    <option value="male">{t('opt_male')}</option>
+                    <option value="female">{t('opt_female')}</option>
+                  </select>
+                  <button
+                    type="submit"
+                    data-testid="btn-save-training"
+                    className="inline-flex items-center justify-center gap-1 px-3.5 py-2 rounded-xl bg-[var(--bg-secondary)] hover:bg-[var(--bg-card)] border border-[var(--border-primary)] text-xs font-semibold text-[var(--text-primary)] cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Simpan</span>
+                  </button>
+                </form>
+
+                {/* Learned entries list */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                      Memori Latihan AI ({totalLearned}/500)
+                    </span>
+                    {totalLearned > 5 && (
+                      <div className="relative w-44">
+                        <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={trainSearch}
+                          onChange={(e) => setTrainSearch(e.target.value)}
+                          placeholder="Cari memori..."
+                          className="w-full pl-8 pr-2.5 py-1 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-input)] text-xs text-[var(--text-primary)]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {trainingList.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--border-secondary)] p-6 text-center text-xs text-[var(--text-muted)]">
+                      {totalLearned === 0
+                        ? 'Belum ada data latihan. Perbaiki gender siswa yang keliru lalu klik "Pelajari Semua Siswa Kelas Ini" atau tambahkan nama di atas.'
+                        : 'Tidak ada nama yang cocok dengan pencarian.'}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border-primary)] rounded-xl border border-[var(--border-primary)] overflow-hidden max-h-[260px] overflow-y-auto">
+                      {trainingList.map(([nameKey, gender]) => (
+                        <div
+                          key={nameKey}
+                          data-testid={`training-entry-${nameKey}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 bg-[var(--bg-card)] hover:bg-[var(--bg-secondary)]/50 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <AvatarSvg gender={gender} size={24} />
+                            <span className="font-medium text-[var(--text-primary)] capitalize truncate">
+                              {nameKey}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSaveTrainingEntry(nameKey, gender === 'male' ? 'female' : 'male')
+                              }
+                              title="Klik untuk menukar gender"
+                              className={`px-2 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
+                                gender === 'female'
+                                  ? 'bg-pink-500/15 text-pink-600 dark:text-pink-400 border border-pink-500/30'
+                                  : 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30'
+                              }`}
+                            >
+                              {gender === 'female' ? t('opt_female') : t('opt_male')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteTrainingEntry(nameKey)}
+                              aria-label={`Hapus latihan ${nameKey}`}
+                              className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[#dc2626] hover:bg-[#dc2626]/10 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 
