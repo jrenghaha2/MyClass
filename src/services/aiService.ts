@@ -1,7 +1,9 @@
 import type { Gender } from '../types/kelasku';
 
 const rawAiApiUrl = String(import.meta.env.VITE_AI_API_URL || '').trim();
-const AI_API_BASE = /^https?:\/\//i.test(rawAiApiUrl) ? rawAiApiUrl.replace(/\/+$/, '') : '';
+const AI_API_BASE = /^https?:\/\//i.test(rawAiApiUrl)
+  ? rawAiApiUrl.replace(/\/api(?:\/detect-gender)?\/?$/i, '').replace(/\/+$/, '')
+  : '';
 
 export interface DetectGenderResponse {
   results: Record<string, Gender>;
@@ -29,7 +31,7 @@ export async function detectGendersWithGemini(names: string[]): Promise<Record<s
     });
   } catch {
     throw new Error(
-      'Tidak bisa terhubung ke server Gemini AI. Pastikan koneksi aktif atau atur VITE_AI_API_URL jika hosting statis.'
+      'Tidak bisa terhubung ke server Gemini AI. Pastikan koneksi aktif atau atur secret VITE_AI_API_URL jika memakai GitHub Pages.'
     );
   }
 
@@ -39,7 +41,7 @@ export async function detectGendersWithGemini(names: string[]): Promise<Record<s
   // Guard against SPA HTML fallback (<!doctype html>) on static hosts like GitHub Pages
   if (!isJson) {
     throw new Error(
-      'Endpoint Gemini AI (/api/detect-gender) tidak tersedia di hosting statis. Kamu tetap bisa memilih gender secara manual.'
+      'Deteksi Gender AI butuh server backend (tidak jalan di GitHub Pages statis). Deploy backend lalu isi secret VITE_AI_API_URL, atau pilih gender secara manual.'
     );
   }
 
