@@ -51,7 +51,8 @@ interface AttendanceModalProps {
     date: string,
     records: Record<string, AttendanceStatus>,
     dayType: 'monday' | 'weekday' | null,
-    scores: Record<string, number>
+    scores: Record<string, number>,
+    syncToSeating: boolean
   ) => Promise<void>;
   t: (key: string) => string;
 }
@@ -74,23 +75,46 @@ export function AttendanceModal({
   onSaveDate,
   t,
 }: AttendanceModalProps) {
-  const [date, setDate] = useState(todayStr());
+  const [date, setDate] = useState(() => todayStr());
   const [records, setRecords] = useState<Record<string, AttendanceStatus>>({});
   const [scores, setScores] = useState<Record<string, string>>({});
+  const [syncToSeating, setSyncToSeating] = useState(true);
+  const [isDirty, setIsDirty] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const studentsRef = useRef(students);
+  studentsRef.current = students;
+  const wasOpenRef = useRef(false);
 
   const dayType = getDayType(date);
+
+  // Always refresh to today's date when reopening modal (prevents stale overnight date)
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      const today = todayStr();
+      setDate(today);
+      setSyncToSeating(true);
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+
+  // Default sync checkbox ON for today, OFF when inspecting another date (user can still toggle)
+  const handleDateChange = (nextDate: string) => {
+    setDate(nextDate);
+    setSyncToSeating(nextDate === todayStr());
+  };
 
   useEffect(() => {
     if (!open) return;
     let active = true;
     setLoading(true);
+    setIsDirty(false);
     onLoadDate(date)
       .then((res) => {
         if (!active) return;
+        const currentStudents = studentsRef.current;
         const nextRec: Record<string, AttendanceStatus> = {};
-        students.forEach((s) => {
+        currentStudents.forEach((s) => {
           if (res.attendance[s.id]) {
             nextRec[s.id] = res.attendance[s.id];
           } else if (res.attendanceExists) {
@@ -100,7 +124,7 @@ export function AttendanceModal({
           }
         });
         const nextScores: Record<string, string> = {};
-        students.forEach((s) => {
+        currentStudents.forEach((s) => {
           nextScores[s.id] = res.nilai[s.id] !== undefined ? String(res.nilai[s.id]) : '';
         });
         setRecords(nextRec);
@@ -112,7 +136,7 @@ export function AttendanceModal({
     return () => {
       active = false;
     };
-  }, [open, date, students, onLoadDate]);
+  }, [open, date, onLoadDate]);
 
   if (!open) return null;
 
@@ -122,6 +146,7 @@ export function AttendanceModal({
       next[s.id] = st;
     });
     setRecords(next);
+    setIsDirty(true);
   };
 
   const handleSave = async () => {
@@ -138,11 +163,15 @@ export function AttendanceModal({
           }
         });
       }
-      await onSaveDate(date, records, dayType, numericScores);
+      await onSaveDate(date, records, dayType, numericScores, syncToSeating);
+      setIsDirty(false);
     } finally {
       setSaving(false);
     }
   };
+
+  const presentDraftCount = students.filter((s) => (records[s.id] || 'H') === 'H').length;
+  const absentDraftCount = students.length - presentDraftCount;
 
   return (
     <div
@@ -196,7 +225,7 @@ export function AttendanceModal({
               id="att-date-picker"
               type="date"
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={(e) => handleDateChange(e.target.value)}
               className="px-2.5 py-1.5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-input)] text-xs font-mono-num text-[var(--text-primary)]"
             />
           </div>
@@ -270,7 +299,10 @@ export function AttendanceModal({
                           <button
                             key={opt.code}
                             type="button"
-                            onClick={() => setRecords((prev) => ({ ...prev, [s.id]: opt.code }))}
+                            onClick={() => {
+                              setRecords((prev) => ({ ...prev, [s.id]: opt.code }));
+                              setIsDirty(true);
+                            }}
                             title={t(opt.labelKey)}
                             className={`w-8 h-8 rounded-lg text-xs font-bold border cursor-pointer transition-colors ${
                               st === opt.code
@@ -291,9 +323,10 @@ export function AttendanceModal({
                           placeholder={t('lbl_nilai_label')}
                           aria-label={`Nilai ${s.name}`}
                           value={scores[s.id] ?? ''}
-                          onChange={(e) =>
-                            setScores((prev) => ({ ...prev, [s.id]: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            setScores((prev) => ({ ...prev, [s.id]: e.target.value }));
+                            setIsDirty(true);
+                          }}
                           className="w-16 px-2 py-1.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-input)] text-xs font-mono-num text-center text-[var(--text-primary)]"
                         />
                       )}
@@ -306,23 +339,49 @@ export function AttendanceModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-[var(--border-primary)] bg-[var(--bg-secondary)]">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-card)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer"
-          >
-            {t('btn_close')}
-          </button>
-          <button
-            type="button"
-            disabled={saving || loading}
-            onClick={handleSave}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-          >
-            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-            <span>{t('btn_save_att')}</span>
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-3.5 border-t border-[var(--border-primary)] bg-[var(--bg-secondary)]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <label className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="att-sync-seating-checkbox"
+                checked={syncToSeating}
+                onChange={(e) => setSyncToSeating(e.target.checked)}
+                className="rounded accent-[var(--accent-primary)]"
+              />
+              <span>Sinkronkan ke bangku</span>
+            </label>
+            <span className="font-mono-num text-[var(--text-muted)]">
+              <strong className="text-[#16a34a]">{presentDraftCount} H</strong>
+              {' · '}
+              <strong className={absentDraftCount > 0 ? 'text-[#dc2626]' : 'text-[var(--text-muted)]'}>
+                {absentDraftCount} Tidak hadir
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 ml-auto">
+            {isDirty && (
+              <span className="text-[11px] font-medium text-[#d97706]">Belum disimpan</span>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-card)] text-xs font-medium text-[var(--text-secondary)] cursor-pointer"
+            >
+              {t('btn_close')}
+            </button>
+            <button
+              type="button"
+              data-testid="btn-save-attendance"
+              disabled={saving || loading}
+              onClick={handleSave}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+            >
+              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+              <span>{t('btn_save_att')}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

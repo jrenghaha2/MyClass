@@ -256,7 +256,15 @@ export function shuffleSeatsPure(
   shuffler: <T>(arr: readonly T[]) => T[] = cryptoShuffle
 ): { nextSeats: Seat[]; lockedCount: number; shuffledCount: number } {
   const present = students.filter((s) => s.status === 'present');
-  const nextSeats = seats.map((s) => ({ ...s }));
+  const presentIds = new Set(present.map((s) => s.id));
+
+  // Always clear absent or removed students from seats (even if locked)
+  const nextSeats = seats.map((s) => {
+    if (s.disabled || (s.studentId && !presentIds.has(s.studentId))) {
+      return { ...s, studentId: null, locked: false };
+    }
+    return { ...s };
+  });
 
   if (present.length === 0) {
     return { nextSeats, lockedCount: 0, shuffledCount: 0 };
@@ -286,6 +294,80 @@ export function shuffleSeatsPure(
     nextSeats,
     lockedCount: lockedStudentIds.size,
     shuffledCount: Math.min(shuffled.length, freeSeatIndices.length),
+  };
+}
+
+/**
+ * Pure reconciler that guarantees student presence status and seating chart
+ * stay strictly in sync with attendance records:
+ * - 'H' -> status 'present' (assigned to an open seat if not already seated)
+ * - 'S' | 'I' | 'A' -> status 'absent' (removed from any seat, even if locked)
+ * - Already-seated present students keep their existing seats.
+ */
+export function syncAttendanceToSeating(
+  students: Student[],
+  seats: Seat[],
+  records: Record<string, AttendanceStatus>
+): {
+  nextStudents: Student[];
+  nextSeats: Seat[];
+  changed: boolean;
+  presentCount: number;
+  absentCount: number;
+} {
+  let changed = false;
+
+  const nextStudents: Student[] = students.map((s) => {
+    const code = records[s.id];
+    if (!code) return s;
+    const nextStatus = code === 'H' ? ('present' as const) : ('absent' as const);
+    if (nextStatus !== s.status) {
+      changed = true;
+      return { ...s, status: nextStatus };
+    }
+    return s;
+  });
+
+  const presentIds = new Set(
+    nextStudents.filter((s) => s.status === 'present').map((s) => s.id)
+  );
+
+  const seenSeated = new Set<string>();
+  const nextSeats: Seat[] = seats.map((seat) => {
+    if (seat.disabled) {
+      if (seat.studentId !== null || seat.locked) {
+        changed = true;
+        return { ...seat, studentId: null, locked: false };
+      }
+      return { ...seat };
+    }
+    if (seat.studentId) {
+      if (!presentIds.has(seat.studentId) || seenSeated.has(seat.studentId)) {
+        changed = true;
+        return { ...seat, studentId: null, locked: false };
+      }
+      seenSeated.add(seat.studentId);
+    }
+    return { ...seat };
+  });
+
+  nextStudents
+    .filter((s) => s.status === 'present' && !seenSeated.has(s.id))
+    .forEach((stu) => {
+      const idx = nextSeats.findIndex((seat) => !seat.disabled && !seat.studentId);
+      if (idx >= 0) {
+        nextSeats[idx] = { ...nextSeats[idx], studentId: stu.id };
+        seenSeated.add(stu.id);
+        changed = true;
+      }
+    });
+
+  return {
+    nextStudents,
+    nextSeats,
+    changed,
+    presentCount: presentIds.size,
+    absentCount: nextStudents.length - presentIds.size,
   };
 }
 

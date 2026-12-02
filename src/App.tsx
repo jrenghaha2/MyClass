@@ -61,6 +61,7 @@ import {
   initSeats,
   normalizeTeacherDeskPos,
   shuffleSeatsPure,
+  syncAttendanceToSeating,
   syncStudentsBulk,
   todayStr,
 } from './utils/kelaskuLogic';
@@ -130,7 +131,7 @@ function createDemoBootstrap() {
   const today = todayStr();
   const sampleAtt: Record<string, Record<string, AttendanceStatus>> = {
     [today]: Object.fromEntries(
-      seeded.students.map((s, idx) => [s.id, idx === 3 ? 'S' : idx === 7 ? 'I' : 'H'])
+      seeded.students.map((s) => [s.id, 'H' as AttendanceStatus])
     ),
   };
   const sampleNilai: Record<string, NilaiDoc> = {
@@ -336,15 +337,31 @@ function KelasKuApp() {
       isHydratingClassRef.current = true;
       setSyncStatus('syncing');
       try {
-        const loaded = await loadClassState(uid, classId);
+        const [loaded, todayAtt] = await Promise.all([
+          loadClassState(uid, classId),
+          loadAttendanceAndNilaiForDate(uid, classId, todayStr()).catch(() => ({
+            attendanceExists: false,
+            attendance: {} as Record<string, AttendanceStatus>,
+            nilai: {} as Record<string, number>,
+          })),
+        ]);
         if (loaded) {
+          const rows = loaded.rows || 4;
+          const cols = loaded.cols || 5;
+          const rawStudents = loaded.students || [];
+          const rawSeats = initSeats(rows, cols, loaded.seats || []);
+          const reconciled = syncAttendanceToSeating(
+            rawStudents,
+            rawSeats,
+            todayAtt.attendanceExists ? todayAtt.attendance : {}
+          );
+
+          let hydratedState: KelasKuState | null = null;
           setState((prev) => {
-            const rows = loaded.rows || 4;
-            const cols = loaded.cols || 5;
-            return {
+            hydratedState = {
               ...prev,
-              students: loaded.students || [],
-              seats: initSeats(rows, cols, loaded.seats || []),
+              students: reconciled.nextStudents,
+              seats: reconciled.nextSeats,
               rows,
               cols,
               pov: loaded.pov || 'teacher',
@@ -352,7 +369,13 @@ function KelasKuApp() {
               pickerHistory: loaded.pickerHistory || [],
               pickerAllowRepeat: Boolean(loaded.pickerAllowRepeat),
             };
+            return hydratedState;
           });
+
+          // If today's attendance reconciled stale seating/status, save cleaned state back to cloud
+          if (reconciled.changed && hydratedState && !user?.isDemo) {
+            void saveClassState(uid, classId, hydratedState).catch(() => {});
+          }
         }
         setSyncStatus('synced');
       } catch {
@@ -793,12 +816,59 @@ function KelasKuApp() {
     showToast(t('toast_student_added'), 'success');
   };
 
+  // Mirror manual Hadir/Absen changes from Kelola Siswa into today's existing attendance doc
+  const syncStudentStatusesToTodayAttendance = useCallback(
+    async (updatedStudents: Student[]) => {
+      if (!user || !activeClassId) return;
+      const today = todayStr();
+      if (user.isDemo) {
+        const existing = demoAttStoreRef.current[today];
+        if (!existing) return;
+        const nextRec: Record<string, AttendanceStatus> = { ...existing };
+        updatedStudents.forEach((s) => {
+          if (s.status === 'present') {
+            nextRec[s.id] = 'H';
+          } else {
+            const prevCode = nextRec[s.id];
+            nextRec[s.id] = prevCode === 'S' || prevCode === 'I' ? prevCode : 'A';
+          }
+        });
+        demoAttStoreRef.current[today] = nextRec;
+        return;
+      }
+      if (!user.emailVerified) return;
+      try {
+        const existingDoc = await loadAttendanceAndNilaiForDate(user.uid, activeClassId, today);
+        if (!existingDoc.attendanceExists) return;
+        const nextRec: Record<string, AttendanceStatus> = { ...existingDoc.attendance };
+        let diff = false;
+        updatedStudents.forEach((s) => {
+          const prevCode = nextRec[s.id];
+          const desired: AttendanceStatus =
+            s.status === 'present' ? 'H' : prevCode === 'S' || prevCode === 'I' ? prevCode : 'A';
+          if (prevCode !== desired) {
+            nextRec[s.id] = desired;
+            diff = true;
+          }
+        });
+        if (diff) {
+          await saveAttendanceAndNilai(user.uid, activeClassId, today, nextRec, null, {});
+        }
+      } catch {
+        // non-fatal background sync
+      }
+    },
+    [user, activeClassId]
+  );
+
   const handleUpdateStudent = (id: string, name: string, gender: Gender, status: StudentStatus) => {
     const prevStudent = state.students.find((s) => s.id === id);
+    let nextStudentsSnapshot: Student[] = [];
     updateState((prev) => {
       const nextStudents = prev.students.map((s) =>
         s.id === id ? { ...s, name, gender, status } : s
       );
+      nextStudentsSnapshot = nextStudents;
       const nextSeats = prev.seats.map((s) => ({ ...s }));
       if (status === 'absent') {
         nextSeats.forEach((s) => {
@@ -816,6 +886,9 @@ function KelasKuApp() {
     // Auto-learn whenever teacher corrects a student's gender
     if (prevStudent && prevStudent.gender !== gender) {
       handleSaveTrainingEntry(name, gender);
+    }
+    if (prevStudent && prevStudent.status !== status && nextStudentsSnapshot.length > 0) {
+      void syncStudentStatusesToTodayAttendance(nextStudentsSnapshot);
     }
     showToast(t('toast_student_updated'), 'success');
   };
@@ -843,8 +916,10 @@ function KelasKuApp() {
   };
 
   const handleMarkAllStudents = (status: StudentStatus) => {
+    let nextStudentsSnapshot: Student[] = [];
     updateState((prev) => {
       const nextStudents = prev.students.map((s) => ({ ...s, status }));
+      nextStudentsSnapshot = nextStudents;
       const nextSeats = prev.seats.map((s) => ({ ...s }));
       if (status === 'absent') {
         nextSeats.forEach((s) => {
@@ -862,6 +937,9 @@ function KelasKuApp() {
       }
       return { ...prev, students: nextStudents, seats: nextSeats };
     });
+    if (nextStudentsSnapshot.length > 0) {
+      void syncStudentStatusesToTodayAttendance(nextStudentsSnapshot);
+    }
     showToast(status === 'present' ? t('toast_all_present') : t('toast_all_absent'), 'info');
   };
 
@@ -969,7 +1047,8 @@ function KelasKuApp() {
     date: string,
     records: Record<string, AttendanceStatus>,
     dayType: 'monday' | 'weekday' | null,
-    scores: Record<string, number>
+    scores: Record<string, number>,
+    syncToSeating: boolean = date === todayStr()
   ) => {
     if (!user || !activeClassId) return;
     if (user.isDemo) {
@@ -987,37 +1066,35 @@ function KelasKuApp() {
       void writeActivityLog(user, 'attendance', { date, className: activeClass?.name || '' });
     }
 
-    // Mirror legacy app-core.js behavior: if saving today's date, sync seating chart statuses
-    if (date === todayStr()) {
+    let syncedSummary = '';
+    if (syncToSeating) {
+      let syncedStateSnapshot: KelasKuState | null = null;
+      let presentCount = 0;
+      let absentCount = 0;
       updateState((prev) => {
-        const nextStudents = prev.students.map((s) => {
-          const code = records[s.id];
-          if (!code) return s;
-          return { ...s, status: code === 'H' ? ('present' as const) : ('absent' as const) };
-        });
-        const absentSet = new Set(
-          nextStudents.filter((s) => s.status === 'absent').map((s) => s.id)
-        );
-        const nextSeats = prev.seats.map((seat) =>
-          seat.studentId && absentSet.has(seat.studentId)
-            ? { ...seat, studentId: null, locked: false }
-            : { ...seat }
-        );
-        const seated = new Set(nextSeats.map((s) => s.studentId).filter(Boolean));
-        nextStudents
-          .filter((s) => s.status === 'present' && !seated.has(s.id))
-          .forEach((stu) => {
-            const idx = nextSeats.findIndex((seat) => !seat.disabled && !seat.studentId);
-            if (idx >= 0) nextSeats[idx].studentId = stu.id;
-          });
-        return { ...prev, students: nextStudents, seats: nextSeats };
+        const res = syncAttendanceToSeating(prev.students, prev.seats, records);
+        presentCount = res.presentCount;
+        absentCount = res.absentCount;
+        syncedStateSnapshot = { ...prev, students: res.nextStudents, seats: res.nextSeats };
+        return syncedStateSnapshot;
       });
+      setShuffleEvent(null);
+      syncedSummary = ` · Denah disinkronkan (${presentCount} hadir, ${absentCount} tidak hadir)`;
+
+      // Flush synced seating state immediately to Firestore so an immediate refresh never loses sync
+      if (!user.isDemo && user.emailVerified && syncedStateSnapshot) {
+        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+        void saveClassState(user.uid, activeClassId, syncedStateSnapshot)
+          .then(() => setSyncStatus('synced'))
+          .catch(() => setSyncStatus('error'));
+      }
     }
 
-    showToast(
-      Object.keys(scores).length > 0 ? `${t('toast_att_saved')} & ${t('toast_nilai_saved')}` : t('toast_att_saved'),
-      'success'
-    );
+    const baseMsg =
+      Object.keys(scores).length > 0
+        ? `${t('toast_att_saved')} & ${t('toast_nilai_saved')}`
+        : t('toast_att_saved');
+    showToast(`${baseMsg}${syncedSummary}`, 'success');
   };
 
   const handleFetchAttendanceRange = useCallback(
@@ -1068,11 +1145,19 @@ function KelasKuApp() {
       entries.forEach(([d, recs]) => {
         demoAttStoreRef.current[d] = recs;
       });
-      return;
+    } else {
+      await Promise.all(
+        entries.map(([date, recs]) => saveAttendanceAndNilai(user.uid, activeClassId, date, recs, null, {}))
+      );
     }
-    await Promise.all(
-      entries.map(([date, recs]) => saveAttendanceAndNilai(user.uid, activeClassId, date, recs, null, {}))
-    );
+
+    const todayRecs = recordsByDate[todayStr()];
+    if (todayRecs) {
+      updateState((prev) => {
+        const res = syncAttendanceToSeating(prev.students, prev.seats, todayRecs);
+        return { ...prev, students: res.nextStudents, seats: res.nextSeats };
+      });
+    }
   };
 
   const handleFetchNilaiRange = useCallback(

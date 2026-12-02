@@ -14,6 +14,7 @@ import {
   moveTeacherDeskVisual,
   parseAttendanceCSV,
   shuffleSeatsPure,
+  syncAttendanceToSeating,
   syncStudentsBulk,
 } from './kelaskuLogic';
 
@@ -152,3 +153,69 @@ test('extractAttendanceRecords and extractNilaiScores support both structured an
   assert.deepEqual(structuredNilai, { stu_1: 95, stu_2: 100 });
   assert.deepEqual(legacyNilai, { stu_1: 88 });
 });
+
+test('syncAttendanceToSeating evicts S/I/A (even locked) and seats unseated H into open non-disabled seats', () => {
+  const students = [
+    { id: 's1', name: 'Abel', gender: 'male' as const, status: 'present' as const },
+    { id: 's2', name: 'Ishak', gender: 'male' as const, status: 'absent' as const },
+    { id: 's3', name: 'Citra', gender: 'female' as const, status: 'present' as const },
+    { id: 's4', name: 'Dian', gender: 'female' as const, status: 'present' as const },
+  ];
+  const seats = [
+    { studentId: 's1', locked: true, disabled: false }, // Abel will be marked A -> must evict & unlock
+    { studentId: null, locked: false, disabled: true }, // Disabled -> must stay empty
+    { studentId: 's3', locked: false, disabled: false }, // Citra stays H -> keeps seat 2
+    { studentId: 's4', locked: false, disabled: false }, // Dian will be marked S -> must evict
+    { studentId: null, locked: false, disabled: false }, // Open seat
+  ];
+
+  const res = syncAttendanceToSeating(students, seats, {
+    s1: 'A',
+    s2: 'H',
+    s3: 'H',
+    s4: 'S',
+  });
+
+  assert.equal(res.changed, true);
+  assert.equal(res.presentCount, 2);
+  assert.equal(res.absentCount, 2);
+  assert.equal(res.nextStudents.find((s) => s.id === 's1')?.status, 'absent');
+  assert.equal(res.nextStudents.find((s) => s.id === 's2')?.status, 'present');
+  assert.equal(res.nextStudents.find((s) => s.id === 's4')?.status, 'absent');
+
+  // Seat 0 was emptied when s1 became A, so unseated present s2 takes first open non-disabled seat (0)
+  assert.equal(res.nextSeats[0].studentId, 's2');
+  assert.equal(res.nextSeats[0].locked, false);
+  // Disabled seat 1 remains empty
+  assert.equal(res.nextSeats[1].studentId, null);
+  // Already-seated present s3 keeps exact seat 2
+  assert.equal(res.nextSeats[2].studentId, 's3');
+  // Evicted s4's seat 3 is now empty
+  assert.equal(res.nextSeats[3].studentId, null);
+  // No absent students anywhere on seats
+  assert.equal(res.nextSeats.some((s) => s.studentId === 's1' || s.studentId === 's4'), false);
+});
+
+test('shuffleSeatsPure evicts absent students even from locked seats and handles all-absent gracefully', () => {
+  const students = [
+    { id: 's1', name: 'Andi', gender: 'male' as const, status: 'absent' as const },
+    { id: 's2', name: 'Budi', gender: 'male' as const, status: 'present' as const },
+  ];
+  const seats = [
+    { studentId: 's1', locked: true, disabled: false },
+    { studentId: 's2', locked: false, disabled: false },
+  ];
+
+  const res = shuffleSeatsPure(students, seats, (arr) => [...arr]);
+  assert.equal(res.lockedCount, 0);
+  assert.equal(res.nextSeats.some((s) => s.studentId === 's1'), false);
+  assert.equal(res.nextSeats.some((s) => s.studentId === 's2'), true);
+
+  // All absent -> all seats cleared
+  const allAbsentRes = shuffleSeatsPure(
+    students.map((s) => ({ ...s, status: 'absent' as const })),
+    seats
+  );
+  assert.equal(allAbsentRes.nextSeats.every((s) => s.studentId === null && !s.locked), true);
+});
+
