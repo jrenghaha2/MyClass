@@ -50,6 +50,7 @@ interface SeatingViewProps {
   onToggleLock: (seatIndex: number) => void;
   onToggleDisable: (seatIndex: number) => void;
   onToggleGender: (seatIndex: number) => void;
+  onSwapSeats: (fromIndex: number, toIndex: number) => void;
   onChangeTeacherDeskPos: (pos: TeacherDeskPos) => void;
   onOpenClassSelector: () => void;
   t: (key: string) => string;
@@ -71,6 +72,7 @@ export function SeatingView({
   onToggleLock,
   onToggleDisable,
   onToggleGender,
+  onSwapSeats,
   onChangeTeacherDeskPos,
   onOpenClassSelector,
   t,
@@ -101,6 +103,31 @@ export function SeatingView({
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [isDraggingDesk, setIsDraggingDesk] = useState(false);
   const [dragOverSlot, setDragOverSlot] = useState<string | null>(null);
+  const [swapSourceIdx, setSwapSourceIdx] = useState<number | null>(null);
+  const [seatDrag, setSeatDrag] = useState<{
+    fromIdx: number;
+    overIdx: number | null;
+    x: number;
+    y: number;
+    cardWidth: number;
+  } | null>(null);
+
+  const onSwapSeatsRef = useRef(onSwapSeats);
+  onSwapSeatsRef.current = onSwapSeats;
+
+  const suppressClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const dragSessionRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    fromIdx: number;
+    startX: number;
+    startY: number;
+    cardWidth: number;
+    active: boolean;
+    overIdx: number | null;
+    holdTimer: number | null;
+  } | null>(null);
 
   const persistFirstSession = useCallback((next: SessionColorGroup | null) => {
     setFirstSessionColor(next);
@@ -211,9 +238,196 @@ export function SeatingView({
 
   useEffect(() => {
     const closeMenu = () => setOpenMenuIdx(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenuIdx(null);
+        setSwapSourceIdx(null);
+        if (dragCleanupRef.current) {
+          dragCleanupRef.current();
+          dragCleanupRef.current = null;
+        }
+        setSeatDrag(null);
+      }
+    };
     document.addEventListener('click', closeMenu);
-    return () => document.removeEventListener('click', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('click', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+    };
+  }, []);
+
+  const findSeatIndexAtPoint = useCallback((clientX: number, clientY: number): number | null => {
+    const els =
+      typeof document.elementsFromPoint === 'function'
+        ? document.elementsFromPoint(clientX, clientY)
+        : [document.elementFromPoint(clientX, clientY)].filter((x): x is Element => Boolean(x));
+
+    for (const el of els) {
+      const seatEl = el.closest('[data-seat-index]');
+      if (!seatEl) continue;
+      if (seatEl.getAttribute('data-seat-disabled') === 'true') return null;
+      const raw = seatEl.getAttribute('data-seat-index');
+      if (raw !== null) {
+        const idx = Number.parseInt(raw, 10);
+        if (Number.isInteger(idx) && idx >= 0) return idx;
+      }
+    }
+    return null;
+  }, []);
+
+  const startSeatPointerDrag = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, seatIdx: number) => {
+      if (formasiMode || swapSourceIdx !== null) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      const seat = state.seats[seatIdx];
+      if (!seat || seat.disabled || !seat.studentId) return;
+
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const cardWidth = Math.min(184, Math.max(108, Math.round(rect.width)));
+
+      const session = {
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        fromIdx: seatIdx,
+        startX: e.clientX,
+        startY: e.clientY,
+        cardWidth,
+        active: false,
+        overIdx: seatIdx as number | null,
+        holdTimer: null as number | null,
+      };
+      dragSessionRef.current = session;
+
+      const cleanup = () => {
+        if (session.holdTimer !== null) {
+          window.clearTimeout(session.holdTimer);
+          session.holdTimer = null;
+        }
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerEnd);
+        window.removeEventListener('pointercancel', onPointerEnd);
+        window.removeEventListener('touchmove', onTouchMove);
+        if (dragSessionRef.current === session) {
+          dragSessionRef.current = null;
+        }
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const activateDrag = (x: number, y: number) => {
+        if (session.active) return;
+        session.active = true;
+        setOpenMenuIdx(null);
+        if (session.pointerType === 'touch' && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate(15);
+          } catch {
+            // ignore unsupported haptics
+          }
+        }
+        const overIdx = findSeatIndexAtPoint(x, y);
+        session.overIdx = overIdx;
+        setSeatDrag({
+          fromIdx: session.fromIdx,
+          overIdx,
+          x,
+          y,
+          cardWidth: session.cardWidth,
+        });
+      };
+
+      const onTouchMove = (te: TouchEvent) => {
+        if (session.active) {
+          te.preventDefault();
+        }
+      };
+
+      const onPointerMove = (me: PointerEvent) => {
+        if (me.pointerId !== session.pointerId) return;
+        const dist = Math.hypot(me.clientX - session.startX, me.clientY - session.startY);
+
+        if (!session.active) {
+          if (session.pointerType === 'touch') {
+            // Finger moved before hold completed -> user is scrolling page normally
+            if (dist > 10) {
+              cleanup();
+            }
+            return;
+          }
+          if (dist > 6) {
+            activateDrag(me.clientX, me.clientY);
+          }
+          return;
+        }
+
+        const overIdx = findSeatIndexAtPoint(me.clientX, me.clientY);
+        session.overIdx = overIdx;
+        setSeatDrag({
+          fromIdx: session.fromIdx,
+          overIdx,
+          x: me.clientX,
+          y: me.clientY,
+          cardWidth: session.cardWidth,
+        });
+      };
+
+      const onPointerEnd = (ue: PointerEvent) => {
+        if (ue.pointerId !== session.pointerId) return;
+        const wasActive = session.active;
+        const fromIdx = session.fromIdx;
+        const fallbackOver = session.overIdx;
+        cleanup();
+
+        if (wasActive) {
+          suppressClickRef.current = true;
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 140);
+
+          if (ue.type === 'pointerup') {
+            const finalTarget = findSeatIndexAtPoint(ue.clientX, ue.clientY) ?? fallbackOver;
+            if (finalTarget !== null && finalTarget !== fromIdx) {
+              onSwapSeatsRef.current(fromIdx, finalTarget);
+            }
+          }
+          setSeatDrag(null);
+        }
+      };
+
+      if (e.pointerType === 'touch') {
+        session.holdTimer = window.setTimeout(() => {
+          session.holdTimer = null;
+          if (dragSessionRef.current === session && !session.active) {
+            activateDrag(session.startX, session.startY);
+          }
+        }, 220);
+      }
+
+      dragCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerEnd);
+      window.addEventListener('pointercancel', onPointerEnd);
+      window.addEventListener('touchmove', onTouchMove, { passive: false });
+    },
+    [formasiMode, swapSourceIdx, state.seats, findSeatIndexAtPoint]
+  );
 
   // Measure seat coordinates & schedule flight landing + auto-dismiss of move trail
   useEffect(() => {
@@ -249,13 +463,19 @@ export function SeatingView({
     };
   }, [showMoveTrail, state.pov, state.rows, state.cols, measureSeatCenters]);
 
-  // Dismiss stale trail if grid dimensions change
+  // Dismiss stale trail & transient swap/drag state if grid dimensions change
   useEffect(() => {
     if (shuffleEvent) {
       setDismissedTrailId(shuffleEvent.id);
       setSettledShuffleId(shuffleEvent.id);
     }
     setHoveredMoveStudentId(null);
+    setSwapSourceIdx(null);
+    if (dragCleanupRef.current) {
+      dragCleanupRef.current();
+      dragCleanupRef.current = null;
+    }
+    setSeatDrag(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.rows, state.cols]);
 
@@ -529,6 +749,12 @@ export function SeatingView({
             onClick={() => {
               setFormasiMode((v) => !v);
               setOpenMenuIdx(null);
+              setSwapSourceIdx(null);
+              if (dragCleanupRef.current) {
+                dragCleanupRef.current();
+                dragCleanupRef.current = null;
+              }
+              setSeatDrag(null);
             }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
               formasiMode
@@ -787,6 +1013,42 @@ export function SeatingView({
         </div>
       )}
 
+      {/* 2-Tap Menu Swap Mode Banner */}
+      {swapSourceIdx !== null && (() => {
+        const srcSeat = state.seats[swapSourceIdx];
+        const srcStudent = srcSeat?.studentId ? studentMap.get(srcSeat.studentId) : null;
+        if (!srcStudent) return null;
+        return (
+          <div
+            data-testid="swap-mode-banner"
+            className="mb-3.5 px-3.5 py-2 rounded-xl bg-[var(--accent-primary)]/12 border border-[var(--accent-primary)]/45 flex items-center justify-between gap-2.5 text-xs text-[var(--text-primary)]"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ArrowLeftRight className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+              <span className="leading-snug">
+                <strong className="font-semibold text-[var(--accent-primary)]">
+                  {srcStudent.name}
+                </strong>{' '}
+                <span className="font-mono-num text-[var(--text-muted)]">
+                  (#{swapSourceIdx + 1})
+                </span>
+                {' · '}
+                {t('swap_banner_prompt')}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="btn-cancel-swap-mode"
+              onClick={() => setSwapSourceIdx(null)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-secondary)] text-[var(--text-primary)] font-medium cursor-pointer shrink-0 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>{t('btn_cancel')}</span>
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Seating Grid + Movable Teacher Desk */}
       <div className="flex flex-col">
         {renderDockZone('top')}
@@ -840,6 +1102,18 @@ export function SeatingView({
                 const isSessionWhite = sessionColorMode && sessionGroup === 1;
                 const isSessionBlack = sessionColorMode && sessionGroup === 2;
 
+                const isDragOrigin = Boolean(seatDrag && seatDrag.fromIdx === seatIdx);
+                const isDropTarget = Boolean(
+                  seatDrag && !seat.disabled && seatDrag.overIdx === seatIdx && seatDrag.fromIdx !== seatIdx
+                );
+                const isSwapSource = swapSourceIdx === seatIdx;
+                const isSwapModeTarget = Boolean(
+                  swapSourceIdx !== null && swapSourceIdx !== seatIdx && !seat.disabled
+                );
+                const canDragSeat = Boolean(
+                  !formasiMode && swapSourceIdx === null && !seat.disabled && student
+                );
+
                 const seatSurfaceClass = seat.disabled
                   ? 'border-dashed border-2 border-[var(--border-secondary)] opacity-55 hover:opacity-85 hover:border-[var(--accent-primary)] bg-transparent'
                   : sessionColorMode
@@ -848,21 +1122,33 @@ export function SeatingView({
                           ? 'bg-white/95 text-neutral-900 border-neutral-300 hover:bg-white'
                           : 'bg-[#18181b]/95 text-neutral-50 border-neutral-700 hover:bg-[#232328]'
                       } ${
-                        isHighlighted || isHoveredTarget
-                          ? 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/65 shadow-md'
-                          : isHoveredOrigin
-                            ? 'border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35'
-                            : seat.locked
-                              ? 'border-[var(--seat-locked-border)] ring-2 ring-amber-400/55 shadow-sm'
-                              : 'shadow-sm'
+                        isDropTarget
+                          ? 'border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/60 scale-[1.02] shadow-md'
+                          : isDragOrigin
+                            ? 'border-dashed border-2 border-[var(--accent-primary)]/65 opacity-45 scale-[0.98]'
+                            : isSwapSource || isHighlighted || isHoveredTarget
+                              ? 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/65 shadow-md'
+                              : isHoveredOrigin
+                                ? 'border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35'
+                                : isSwapModeTarget
+                                  ? 'hover:border-[var(--accent-primary)] hover:ring-2 hover:ring-[var(--accent-primary)]/40 shadow-sm'
+                                  : seat.locked
+                                    ? 'border-[var(--seat-locked-border)] ring-2 ring-amber-400/55 shadow-sm'
+                                    : 'shadow-sm'
                       }`
-                    : isHighlighted || isHoveredTarget
-                      ? 'bg-[var(--seat-highlight-bg)] border-[var(--seat-highlight-border)] ring-2 ring-[var(--accent-primary)]/35 shadow-md'
-                      : isHoveredOrigin
-                        ? 'bg-[var(--bg-card)] border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/20'
-                        : seat.locked
-                          ? 'bg-[var(--seat-locked-bg)] border-[var(--seat-locked-border)] shadow-xs'
-                          : 'bg-[var(--bg-card)] border-[var(--border-primary)] hover:border-[var(--border-secondary)] hover:bg-[var(--bg-card-hover)] shadow-xs';
+                    : isDropTarget
+                      ? 'bg-[var(--seat-highlight-bg)] border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/45 scale-[1.02] shadow-md'
+                      : isDragOrigin
+                        ? 'bg-[var(--bg-card)] border-dashed border-2 border-[var(--accent-primary)]/65 opacity-45 scale-[0.98]'
+                        : isSwapSource || isHighlighted || isHoveredTarget
+                          ? 'bg-[var(--seat-highlight-bg)] border-[var(--seat-highlight-border)] ring-2 ring-[var(--accent-primary)]/35 shadow-md'
+                          : isHoveredOrigin
+                            ? 'bg-[var(--bg-card)] border-dashed border-2 border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/20'
+                            : isSwapModeTarget
+                              ? 'bg-[var(--bg-card)] border-[var(--border-primary)] hover:border-[var(--accent-primary)] hover:ring-2 hover:ring-[var(--accent-primary)]/30 shadow-xs'
+                              : seat.locked
+                                ? 'bg-[var(--seat-locked-bg)] border-[var(--seat-locked-border)] shadow-xs'
+                                : 'bg-[var(--bg-card)] border-[var(--border-primary)] hover:border-[var(--border-secondary)] hover:bg-[var(--bg-card-hover)] shadow-xs';
 
                 const seatNumberColorClass =
                   !seat.disabled && isSessionWhite
@@ -907,6 +1193,8 @@ export function SeatingView({
                 return (
                   <div
                     key={`seat-${seatIdx}`}
+                    data-seat-index={seatIdx}
+                    data-seat-disabled={seat.disabled ? 'true' : 'false'}
                     data-seat-number={seatIdx + 1}
                     data-seat-color={
                       sessionColorMode && !seat.disabled
@@ -925,23 +1213,45 @@ export function SeatingView({
                     onMouseLeave={() => {
                       if (hoveredMoveStudentId === student?.id) setHoveredMoveStudentId(null);
                     }}
-                    className={`relative rounded-2xl border p-2.5 md:p-3 flex flex-col items-center justify-center gap-1.5 min-h-[96px] md:min-h-[116px] transition-colors ${
+                    className={`relative rounded-2xl border p-2.5 md:p-3 flex flex-col items-center justify-center gap-1.5 min-h-[96px] md:min-h-[116px] transition-all duration-150 ${
                       isMenuOpen
                         ? 'z-[150]'
-                        : isHoveredTarget
-                          ? 'z-[45]'
-                          : isMovingNow
-                            ? 'z-[30]'
-                            : 'z-0'
+                        : isDropTarget
+                          ? 'z-[50]'
+                          : isHoveredTarget
+                            ? 'z-[45]'
+                            : isMovingNow
+                              ? 'z-[30]'
+                              : 'z-0'
                     } ${seatSurfaceClass}`}
                   >
                     <button
                       type="button"
+                      onPointerDown={(e) => {
+                        if (canDragSeat) {
+                          startSeatPointerDrag(e, seatIdx);
+                        }
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (suppressClickRef.current) {
+                          suppressClickRef.current = false;
+                          return;
+                        }
                         if (formasiMode) {
                           onToggleDisable(seatIdx);
-                        } else if (!seat.disabled) {
+                          return;
+                        }
+                        if (swapSourceIdx !== null && !seat.disabled) {
+                          if (swapSourceIdx === seatIdx) {
+                            setSwapSourceIdx(null);
+                          } else {
+                            onSwapSeats(swapSourceIdx, seatIdx);
+                            setSwapSourceIdx(null);
+                          }
+                          return;
+                        }
+                        if (!seat.disabled) {
                           setOpenMenuIdx((prev) => (prev === seatIdx ? null : seatIdx));
                         }
                       }}
@@ -960,7 +1270,11 @@ export function SeatingView({
                               : `Kursi ${seatIdx + 1}: ${student.name}`
                             : `Kursi ${seatIdx + 1}: Kosong`
                       }
-                      className="w-full h-full flex flex-col items-center justify-center gap-1.5 cursor-pointer text-center"
+                      className={`w-full h-full flex flex-col items-center justify-center gap-1.5 text-center select-none ${
+                        canDragSeat
+                          ? 'cursor-grab active:cursor-grabbing'
+                          : 'cursor-pointer'
+                      }`}
                     >
                       <span
                         className={`absolute top-1.5 left-2 text-[10px] font-mono-num font-semibold ${seatNumberColorClass}`}
@@ -968,8 +1282,24 @@ export function SeatingView({
                         {seatIdx + 1}
                       </span>
 
-                      {seat.locked && !seat.disabled && (
+                      {isDropTarget && (
                         <span
+                          data-testid={`seat-drop-label-${seatIdx + 1}`}
+                          className="absolute -top-2.5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-[var(--accent-primary)] text-white text-[10px] font-bold leading-none pointer-events-none shadow-sm z-10 whitespace-nowrap"
+                        >
+                          {student ? t('swap_target_swap') : t('swap_target_move')}
+                        </span>
+                      )}
+
+                      {!isDropTarget && isSwapSource && (
+                        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-[var(--accent-primary)] text-white text-[9px] font-bold leading-none pointer-events-none">
+                          {t('swap_selected_badge')}
+                        </span>
+                      )}
+
+                      {!isDropTarget && !isSwapSource && seat.locked && !seat.disabled && (
+                        <span
+                          data-testid={`seat-lock-badge-${seatIdx + 1}`}
                           className="absolute top-1.5 right-2 w-4 h-4 rounded-full bg-[var(--seat-locked-border)] text-white flex items-center justify-center"
                           title={t('ctx_lock')}
                         >
@@ -977,7 +1307,7 @@ export function SeatingView({
                         </span>
                       )}
 
-                      {!seat.locked && !seat.disabled && moveInfo && (
+                      {!isDropTarget && !isSwapSource && !seat.locked && !seat.disabled && moveInfo && (
                         <span
                           data-testid={`seat-moved-from-${seatIdx + 1}`}
                           title={`Pindah dari kursi #${moveInfo.fromSeat + 1} ke #${seatIdx + 1}`}
@@ -1000,7 +1330,7 @@ export function SeatingView({
                           layout="position"
                           transition={{
                             layout: {
-                              duration: isShuffling ? 0.85 : 0.45,
+                              duration: isShuffling ? 0.85 : 0.35,
                               ease: [0.22, 1, 0.36, 1],
                             },
                           }}
@@ -1032,8 +1362,23 @@ export function SeatingView({
                       <div
                         role="menu"
                         onClick={(e) => e.stopPropagation()}
-                        className="absolute top-8 right-1.5 min-w-[156px] rounded-xl bg-[var(--bg-card)] border border-[var(--border-primary)] shadow-xl p-1.5 flex flex-col gap-0.5 z-[200]"
+                        className="absolute top-8 right-1.5 min-w-[174px] rounded-xl bg-[var(--bg-card)] border border-[var(--border-primary)] shadow-xl p-1.5 flex flex-col gap-0.5 z-[200]"
                       >
+                        {student && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setSwapSourceIdx(seatIdx);
+                              setOpenMenuIdx(null);
+                            }}
+                            className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/10 cursor-pointer text-left"
+                          >
+                            <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t('ctx_swap')}</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           role="menuitem"
@@ -1041,12 +1386,12 @@ export function SeatingView({
                             onToggleLock(seatIdx);
                             setOpenMenuIdx(null);
                           }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer text-left"
+                          className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer text-left"
                         >
                           {seat.locked ? (
-                            <LockOpen className="w-3.5 h-3.5" />
+                            <LockOpen className="w-3.5 h-3.5 shrink-0" />
                           ) : (
-                            <Lock className="w-3.5 h-3.5" />
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
                           )}
                           <span>{seat.locked ? t('ctx_unlock') : t('ctx_lock')}</span>
                         </button>
@@ -1059,9 +1404,9 @@ export function SeatingView({
                               onToggleGender(seatIdx);
                               setOpenMenuIdx(null);
                             }}
-                            className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer text-left"
+                            className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer text-left"
                           >
-                            <UserRound className="w-3.5 h-3.5" />
+                            <UserRound className="w-3.5 h-3.5 shrink-0" />
                             <span>{t('ctx_gender')}</span>
                           </button>
                         )}
@@ -1073,9 +1418,9 @@ export function SeatingView({
                             onToggleDisable(seatIdx);
                             setOpenMenuIdx(null);
                           }}
-                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-[#dc2626] cursor-pointer text-left"
+                          className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-[#dc2626] cursor-pointer text-left"
                         >
-                          <Ban className="w-3.5 h-3.5" />
+                          <Ban className="w-3.5 h-3.5 shrink-0" />
                           <span>{t('ctx_disable')}</span>
                         </button>
                       </div>
@@ -1171,6 +1516,46 @@ export function SeatingView({
 
         {renderDockZone('bottom')}
       </div>
+
+      {/* Floating Seat Drag Preview (Desktop Mouse & Mobile Touch) */}
+      {seatDrag && (() => {
+        const dragSeat = state.seats[seatDrag.fromIdx];
+        const dragStudent = dragSeat?.studentId ? studentMap.get(dragSeat.studentId) : null;
+        if (!dragSeat || !dragStudent) return null;
+        const dragIsWhite = sessionColorMode && seatDrag.fromIdx % safeCols % 2 === 0;
+        const ghostSurface = sessionColorMode
+          ? dragIsWhite
+            ? 'bg-white text-neutral-900 border-[var(--accent-primary)]'
+            : 'bg-[#18181b] text-neutral-50 border-[var(--accent-primary)]'
+          : 'bg-[var(--bg-card)] text-[var(--text-primary)] border-[var(--accent-primary)]';
+
+        return (
+          <div
+            data-testid="seat-drag-ghost"
+            aria-hidden="true"
+            style={{
+              width: `${seatDrag.cardWidth}px`,
+              transform: `translate3d(${Math.round(seatDrag.x - seatDrag.cardWidth / 2)}px, ${Math.round(seatDrag.y - 42)}px, 0) scale(0.96)`,
+            }}
+            className={`fixed top-0 left-0 z-[600] pointer-events-none select-none rounded-2xl border-2 p-2.5 shadow-2xl ring-4 ring-[var(--accent-primary)]/20 flex flex-col items-center justify-center gap-1 ${ghostSurface}`}
+          >
+            <span className="absolute top-1.5 left-2 text-[10px] font-mono-num font-semibold opacity-65">
+              {seatDrag.fromIdx + 1}
+            </span>
+            {dragSeat.locked && (
+              <span className="absolute top-1.5 right-2 w-4 h-4 rounded-full bg-[var(--seat-locked-border)] text-white flex items-center justify-center">
+                <Lock className="w-2.5 h-2.5" />
+              </span>
+            )}
+            <div className="mt-1.5">
+              <AvatarSvg gender={dragStudent.gender} size={40} />
+            </div>
+            <p className="text-xs font-semibold leading-tight text-center break-words w-full line-clamp-2">
+              {dragStudent.name}
+            </p>
+          </div>
+        );
+      })()}
     </section>
   );
 }

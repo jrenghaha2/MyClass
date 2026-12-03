@@ -298,6 +298,75 @@ export function shuffleSeatsPure(
 }
 
 /**
+ * Pure seat swapper / mover for drag-and-drop and 2-tap menu swaps:
+ * - Swaps two occupied seats atomically (each student's `locked` flag travels with them)
+ * - Moves a student into an open empty seat (student's `locked` flag travels; emptied origin unlocks)
+ * - Rejects disabled seats, empty source seats, identical indices, or out-of-bounds indices.
+ */
+export function swapSeatsPure(
+  seats: Seat[],
+  fromIdx: number,
+  toIdx: number
+): {
+  nextSeats: Seat[];
+  changed: boolean;
+  action: 'swap' | 'move' | 'none';
+  movedStudentId: string | null;
+  swappedStudentId: string | null;
+} {
+  if (
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= seats.length ||
+    toIdx >= seats.length
+  ) {
+    return {
+      nextSeats: seats,
+      changed: false,
+      action: 'none',
+      movedStudentId: null,
+      swappedStudentId: null,
+    };
+  }
+
+  const fromSeat = seats[fromIdx];
+  const toSeat = seats[toIdx];
+
+  if (!fromSeat || !toSeat || fromSeat.disabled || toSeat.disabled || !fromSeat.studentId) {
+    return {
+      nextSeats: seats,
+      changed: false,
+      action: 'none',
+      movedStudentId: null,
+      swappedStudentId: null,
+    };
+  }
+
+  const nextSeats = seats.map((s) => ({ ...s }));
+  const isSwap = Boolean(toSeat.studentId);
+
+  nextSeats[toIdx] = {
+    ...toSeat,
+    studentId: fromSeat.studentId,
+    locked: fromSeat.locked,
+  };
+  nextSeats[fromIdx] = {
+    ...fromSeat,
+    studentId: toSeat.studentId,
+    locked: isSwap ? toSeat.locked : false,
+  };
+
+  return {
+    nextSeats,
+    changed: true,
+    action: isSwap ? 'swap' : 'move',
+    movedStudentId: fromSeat.studentId,
+    swappedStudentId: toSeat.studentId,
+  };
+}
+
+/**
  * Pure reconciler that guarantees student presence status and seating chart
  * stay strictly in sync with attendance records:
  * - 'H' -> status 'present' (assigned to an open seat if not already seated)

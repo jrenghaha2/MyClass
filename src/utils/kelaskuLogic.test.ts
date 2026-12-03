@@ -14,6 +14,7 @@ import {
   moveTeacherDeskVisual,
   parseAttendanceCSV,
   shuffleSeatsPure,
+  swapSeatsPure,
   syncAttendanceToSeating,
   syncStudentsBulk,
 } from './kelaskuLogic';
@@ -218,4 +219,43 @@ test('shuffleSeatsPure evicts absent students even from locked seats and handles
   );
   assert.equal(allAbsentRes.nextSeats.every((s) => s.studentId === null && !s.locked), true);
 });
+
+test('swapSeatsPure swaps occupied seats with lock following each student and moves cleanly into empty seats', () => {
+  const baseSeats = [
+    { studentId: 's1', locked: true, disabled: false },
+    { studentId: 's2', locked: false, disabled: false },
+    { studentId: null, locked: false, disabled: false },
+    { studentId: null, locked: false, disabled: true },
+  ];
+
+  // 1. Swap locked s1 with unlocked s2 -> lock travels with s1 to seat 1, seat 0 becomes unlocked s2
+  const swapped = swapSeatsPure(baseSeats, 0, 1);
+  assert.equal(swapped.changed, true);
+  assert.equal(swapped.action, 'swap');
+  assert.equal(swapped.movedStudentId, 's1');
+  assert.equal(swapped.swappedStudentId, 's2');
+  assert.equal(swapped.nextSeats[0].studentId, 's2');
+  assert.equal(swapped.nextSeats[0].locked, false);
+  assert.equal(swapped.nextSeats[1].studentId, 's1');
+  assert.equal(swapped.nextSeats[1].locked, true);
+
+  // 2. Move locked s1 from seat 1 into empty seat 2 -> lock travels with s1; emptied seat 1 unlocks
+  const moved = swapSeatsPure(swapped.nextSeats, 1, 2);
+  assert.equal(moved.changed, true);
+  assert.equal(moved.action, 'move');
+  assert.equal(moved.movedStudentId, 's1');
+  assert.equal(moved.swappedStudentId, null);
+  assert.equal(moved.nextSeats[1].studentId, null);
+  assert.equal(moved.nextSeats[1].locked, false);
+  assert.equal(moved.nextSeats[2].studentId, 's1');
+  assert.equal(moved.nextSeats[2].locked, true);
+
+  // 3. Reject disabled target, empty source, same index, and out-of-bounds
+  assert.equal(swapSeatsPure(moved.nextSeats, 2, 3).changed, false); // disabled target
+  assert.equal(swapSeatsPure(moved.nextSeats, 1, 0).changed, false); // empty source
+  assert.equal(swapSeatsPure(moved.nextSeats, 0, 0).changed, false); // same seat
+  assert.equal(swapSeatsPure(moved.nextSeats, -1, 2).changed, false); // out of bounds
+  assert.equal(swapSeatsPure(moved.nextSeats, 0, 99).changed, false); // out of bounds
+});
+
 

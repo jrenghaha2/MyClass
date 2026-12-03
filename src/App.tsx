@@ -61,6 +61,7 @@ import {
   initSeats,
   normalizeTeacherDeskPos,
   shuffleSeatsPure,
+  swapSeatsPure,
   syncAttendanceToSeating,
   syncStudentsBulk,
   todayStr,
@@ -673,6 +674,29 @@ function KelasKuApp() {
       seats: initSeats(rows, cols, prev.seats),
     }));
     showToast(`Denah diubah ke ${rows} × ${cols}.`, 'success');
+  };
+
+  const handleSwapSeats = (fromIdx: number, toIdx: number) => {
+    const preview = swapSeatsPure(state.seats, fromIdx, toIdx);
+    if (!preview.changed) return;
+
+    setShuffleEvent(null);
+    updateState((prev) => {
+      const res = swapSeatsPure(prev.seats, fromIdx, toIdx);
+      return res.changed ? { ...prev, seats: res.nextSeats } : prev;
+    });
+
+    const movedName =
+      state.students.find((s) => s.id === preview.movedStudentId)?.name || `#${fromIdx + 1}`;
+    const swappedName = preview.swappedStudentId
+      ? state.students.find((s) => s.id === preview.swappedStudentId)?.name || `#${toIdx + 1}`
+      : null;
+
+    if (preview.action === 'swap' && swappedName) {
+      showToast(`${movedName} ↔ ${swappedName}`, 'success');
+    } else {
+      showToast(`${movedName} ${t('swap_moved_to_seat')} #${toIdx + 1}`, 'success');
+    }
   };
 
   const handleToggleLock = (seatIdx: number) => {
@@ -1434,6 +1458,7 @@ function KelasKuApp() {
             onToggleLock={handleToggleLock}
             onToggleDisable={handleToggleDisable}
             onToggleGender={handleToggleSeatGender}
+            onSwapSeats={handleSwapSeats}
             onChangeTeacherDeskPos={handleChangeTeacherDeskPos}
             onOpenClassSelector={() => setClassModalOpen(true)}
             t={t}
